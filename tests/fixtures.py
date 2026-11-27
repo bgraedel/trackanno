@@ -312,6 +312,17 @@ class StubModel:
         return np.column_stack([p, 1.0 - p])
 
 
+class SpeedModel:
+    """Swimming above 190 px/s: the fixture's tracks swim at about 206 and 180."""
+
+    classes_ = np.array(CLASSES)
+
+    def predict_proba(self, X):
+        speed = np.nan_to_num(np.asarray(X, dtype=float)[:, 0])
+        p = np.where(speed > 190.0, 0.9, 0.25)
+        return np.column_stack([p, 1.0 - p])
+
+
 class AreaModel:
     """Exactly right on `planted_case`: inverts area_mean to the fraction moving."""
 

@@ -772,7 +772,9 @@ def test_the_model_page_labels_every_clip(app, root: Path) -> None:
     from trackanno.gui.hub import Hub, ModelPage
     from trackanno.infer.predict import PREDICTIONS_FILE
 
-    cfg, manifest = build_case(root, "page-live", labels=2)
+    from fixtures import SpeedModel
+
+    cfg, manifest = build_case(root, "page-live", labels=2, model_class=SpeedModel)
     before = digest(cfg.paths.csv)
     hub = Hub(str(cfg.path))
     hub.show()

@@ -115,7 +115,19 @@ frames, which is a weaker reading.
 
 Read over the clip (`clips.frames`, 50 frames by default). Keypoint jitter at 100 fps is as large as
 a cell's motion from one frame to the next, so every rate is a change over 0.1 s: the difference of
-two consecutive 0.1 s means, divided by the time between them.
+two consecutive 0.1 s means, divided by the time between them. The rates (speed, turning, rotation)
+are computed per frame over the whole track and then summarised over the clip's frames. The rate on
+a frame compares the 0.1 s before it with the 0.1 s from it on (turning: the heading 0.05 s before
+and after, each over 0.2 s), so it is centred on that frame and reads 0.1 s (0.15 s) past either
+end of the clip. The first and last 0.1 s of a track (0.15 s for turning) have no rate. Path,
+displacement and spread are measured over the clip's frames alone.
+
+Rotation is the slope of a cubic fitted to the Head-Base angle over the 21 frames centred on each
+frame (at 100 fps). It keeps 99% of a turn at 2.5 Hz and 84% at 5 Hz, and drops what is faster:
+on powa7 the angle jitters 2.4° per frame, and a cell beating at 20 to 30 Hz rocks about ±1° with
+each beat (coherent with its flagellum). Unfiltered, these read as about 4 and 2 rad/s. The floor
+on still cells is about 0.5 rad/s. A wobble at a slow beat (2 to 6 Hz) cannot be told from turning
+and stays in the rate.
 
 | columns | definition |
 |---|---|
@@ -123,7 +135,7 @@ two consecutive 0.1 s means, divided by the time between them.
 | `path_length`, `net_displacement`, `straightness`, `radius_gyration` | the box centre's path; straightness needs a mean move above 3x the 0.5 px jitter per 0.1 s |
 | `turn_*` | change of the box centre's heading over 0.1 s, per second |
 | `body_speed_*`, `body_immotile_frac`, `body_path_length`, `body_net_displacement`, `body_straightness`, `body_radius_gyration`, `body_turn_*` | the same for the Head-Base midpoint, which does not sway with the beat |
-| `body_rotation_speed` | rotation of the Head-Base axis over 0.1 s, per second |
+| `body_rotation_speed` | rotation of the Head-Base axis per second: the slope of a cubic fitted over 0.1 s either side of each frame |
 | `body_len_*` | Head to Base distance |
 | `flagellum_len_*`, `_cv` | sum of circular arcs through Base, Flag1..Flag5, Tip |
 | `tip_angle_std` | spread of the Base-to-Tip direction against the body axis |

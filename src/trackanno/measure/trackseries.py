@@ -1,8 +1,10 @@
 """Per-frame series for one track (:func:`build_series`) and its reduction over any window.
 
-A window's features depend only on its frames; ``wave_*`` are added by clipfeatures.
-Speed, rotation and turning compare means over ``KINEMATIC_LAG_S``, since per frame
-keypoint jitter swamps them.
+Speed and turning compare means over ``KINEMATIC_LAG_S``, and rotation is the slope of a cubic
+fitted over one lag either side, since per frame keypoint jitter swamps them. They are centred on
+each frame and computed over the whole track, so a window's value reads one lag either side of
+it (1.5 for turning); the other features read only the window's frames.
+``wave_*`` are added by clipfeatures.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ SERIES_SPEC: dict[str, tuple[str, ...]] = {
     # -- trajectory ---------------------------------------------------------- #
     "speed": ("mean", "median", "p90", "std", "max"),
     "immotile": ("frac",),
+    "turn": (),                     # change of the box centre's heading, rad/s
     # -- quality ------------------------------------------------------------- #
     "present": ("frac",),
     "conf": ("mean", "std"),
@@ -62,8 +65,10 @@ SERIES_SPEC: dict[str, tuple[str, ...]] = {
     "anchor_y": (),
     "body_speed": ("mean", "median", "p90"),
     "body_immotile": ("frac",),
+    "body_turn": (),                # change of the midpoint's heading, rad/s
     # -- orientation --------------------------------------------------------- #
     "body_axis_ang": (),            # Base -> Head, in the lab
+    "body_rotation": (),            # rate of the Base -> Head axis, rad/s
     "tip_ang": (),                  # Base -> Tip, relative to Head -> Base
 }
 
@@ -98,10 +103,6 @@ _FEATURE_NAMES: dict[tuple[str, str], str] = {
 # `kpt_conf_mean` is weighted by the per-frame keypoint count.
 _POOLED_WEIGHT: dict[str, str] = {"kpt_conf": "kpt_conf_n"}
 
-# Sample i spans frames (i - 2*lag, i], so a window's first 2*lag - 1 samples reach before it.
-_LAGGED: tuple[str, ...] = ("speed", "immotile", "body_speed", "body_immotile")
-
-
 def feature_names() -> tuple[str, ...]:
     """Every key :func:`aggregate_window` returns, in a fixed order."""
     names = [
@@ -118,7 +119,7 @@ def kinematic_lag(fps: float) -> int:
 
 
 def _lagged_change(values: np.ndarray, lag: int) -> np.ndarray:
-    """Change per frame from the mean over frames ``(i-2*lag, i-lag]`` to that over ``(i-lag, i]``.
+    """Change per frame from the mean over frames ``[i-lag, i)`` to that over ``[i, i+lag)``.
 
     A row with any NaN is missing; a mean needs half its frames and is timed at the frames it has.
     """
@@ -142,13 +143,67 @@ def _lagged_change(values: np.ndarray, lag: int) -> np.ndarray:
     mean = total / count[:, None]
     centre = when / count                             # mean frame offset within the block
     span = lag + centre[lag:] - centre[:-lag]
-    out[2 * lag - 1:] = (mean[lag:] - mean[:-lag]) / span[:, None]
+    out[lag:n - lag + 1] = (mean[lag:] - mean[:-lag]) / span[:, None]
+    return out
+
+
+def axis_rate(angle: np.ndarray, half: int) -> np.ndarray:
+    """Rate of an angle in rad per frame: the slope at each frame of a cubic fitted to the angle,
+    unwrapped over its finite samples, on the ``2*half + 1`` frames centred there.
+
+    The fit uses the frames it has; NaN where either side has under half its frames. A cubic keeps
+    turning up to about 5 Hz at a 0.1 s half-width and drops what is faster: keypoint jitter, and
+    the body's wobble with a fast beat.
+    """
+    angle = np.asarray(angle, dtype=float)
+    n = angle.size
+    out = np.full(n, np.nan)
+    idx = np.flatnonzero(np.isfinite(angle))
+    width = 2 * half + 1
+    if idx.size < 2 or n < width:
+        return out
+    ang = np.full(n, np.nan)
+    ang[idx] = np.unwrap(angle[idx])
+    order = min(3, 2 * half)
+    offsets = np.arange(-half, half + 1, dtype=float)
+    windows = np.lib.stride_tricks.sliding_window_view(ang, width)
+    ok = np.isfinite(windows)
+    need = (half + 1) // 2
+    fit = (ok[:, :half].sum(axis=1) >= need) & (ok[:, half + 1:].sum(axis=1) >= need)
+    full = ok.all(axis=1)
+    centre = np.arange(half, n - half)
+    # The slope at the centre is a fixed weighting of a full window, summed in a fixed order so a
+    # window gets the same bits in any longer series.
+    weights = np.linalg.pinv(np.vander(offsets, order + 1, increasing=True))[1]
+    slope = np.zeros(int(full.sum()))
+    for k in range(width):
+        slope += windows[full, k] * weights[k]
+    out[centre[full]] = slope
+    for j in np.flatnonzero(fit & ~full):
+        have = ok[j]
+        design = np.vander(offsets[have], order + 1, increasing=True)
+        out[centre[j]] = np.linalg.lstsq(design, windows[j, have], rcond=None)[0][1]
     return out
 
 
 def _wrap(angle: np.ndarray) -> np.ndarray:
     """Angles folded into [-pi, pi)."""
     return (angle + np.pi) % (2 * np.pi) - np.pi
+
+
+def _turn_rate(x: np.ndarray, y: np.ndarray, lag: int) -> np.ndarray:
+    """Signed change of heading per frame from one lag to the next, in rad.
+
+    A heading is the :func:`_lagged_change` of the position where the move clears the noise; the
+    turn on frame i is from the heading half a lag before it to that half a lag after.
+    """
+    v = _lagged_change(np.column_stack([x, y]), lag)
+    moved = np.hypot(v[:, 0], v[:, 1]) * lag > 3.0 * LOCALISATION_NOISE_PX
+    heading = np.where(moved, np.arctan2(v[:, 1], v[:, 0]), np.nan)
+    out = np.full(heading.shape, np.nan)
+    turn = _wrap(heading[lag:] - heading[:-lag]) / lag
+    out[lag // 2:lag // 2 + turn.size] = turn
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -197,6 +252,7 @@ def build_series(
     cols["immotile"] = np.where(
         finite_speed, (cols["speed"] < IMMOTILE_PX_PER_SEC).astype(float), np.nan
     )
+    cols["turn"] = _turn_rate(cols["cx"], cols["cy"], lag) / dt
 
     # Presence means a row exists, whatever its values.
     present = np.zeros(n_frames)
@@ -209,8 +265,8 @@ def build_series(
     if not has_pose:
         for name in ("kpt_conf", "kpt_conf_n", "shape_extent", "shape_pc1", "shape_pc2",
                      "shape_elong", "body_len", "flagellum_len", "flagellum_complete",
-                     "anchor_x", "anchor_y", "body_speed", "body_immotile", "body_axis_ang",
-                     "tip_ang"):
+                     "anchor_x", "anchor_y", "body_speed", "body_immotile", "body_turn",
+                     "body_axis_ang", "body_rotation", "tip_ang"):
             cols[name] = nan.copy()
         return _frame(cols, f_start, n_frames, fps, has_pose=False)
 
@@ -269,8 +325,10 @@ def build_series(
         cols["body_immotile"] = np.where(
             np.isfinite(cols["body_speed"]),
             (cols["body_speed"] < IMMOTILE_PX_PER_SEC).astype(float), np.nan)
+        cols["body_turn"] = _turn_rate(cols["anchor_x"], cols["anchor_y"], lag) / dt
 
         cols["body_axis_ang"] = np.arctan2(py[:, 0] - py[:, 1], px[:, 0] - px[:, 1])
+        cols["body_rotation"] = axis_rate(cols["body_axis_ang"], lag) / dt
         # The flagellum against the body, so the cell's own rotation cancels.
         tip_lab = np.arctan2(py[:, -1] - py[:, 1], px[:, -1] - px[:, 1])
         cols["tip_ang"] = _wrap(tip_lab - cols["body_axis_ang"] - np.pi)
@@ -307,7 +365,7 @@ def aggregate_window(
     if built is not None and not np.isclose(float(built), float(fps)):
         raise ValueError(f"series built at {built} fps cannot be read at {fps} fps")
     lag = kinematic_lag(fps)
-    win = _window(series, f_start, f_end, lag)
+    win = _window(series, f_start, f_end)
     dt = 1.0 / max(fps, 1e-6)
 
     out: dict[str, float] = {}
@@ -323,7 +381,7 @@ def aggregate_window(
     return out
 
 
-def _window(series: pd.DataFrame, f_start: int, f_end: int, lag: int) -> dict[str, np.ndarray]:
+def _window(series: pd.DataFrame, f_start: int, f_end: int) -> dict[str, np.ndarray]:
     """Slice every column to ``[f_start, f_end)`` by absolute frame, positionally."""
     n_rows = len(series.index)
     if n_rows == 0:
@@ -338,13 +396,7 @@ def _window(series: pd.DataFrame, f_start: int, f_end: int, lag: int) -> dict[st
             f"[{origin}, {origin + n_rows}); build the series over a wider range"
         )
     block = series.to_numpy()[i0:i1]
-    win = {name: block[:, j] for j, name in enumerate(series.columns)}
-    for name in _LAGGED:
-        # Copy: the slice is a view onto the caller's frame.
-        edge = win[name].copy()
-        edge[:2 * lag - 1] = np.nan
-        win[name] = edge
-    return win
+    return {name: block[:, j] for j, name in enumerate(series.columns)}
 
 
 def _reduce(win: dict[str, np.ndarray], out: dict[str, float]) -> None:
@@ -389,30 +441,24 @@ def _path(x: np.ndarray, y: np.ndarray, speed: np.ndarray, dt: float, lag: int,
     return True
 
 
-def _turning(x: np.ndarray, y: np.ndarray, dt: float, lag: int,
+def _turning(x: np.ndarray, y: np.ndarray, turn: np.ndarray,
              out: dict[str, float], prefix: str) -> None:
-    """Spread and turning of a position over the window."""
+    """Spread of a position over the window, and its turn rate (rad/s) on the window's frames."""
     out[prefix + "radius_gyration"] = _safe(
         np.sqrt(np.nanmean((x - np.nanmean(x)) ** 2 + (y - np.nanmean(y)) ** 2))
     )
-    # Heading over one lag where the move clears the noise; turn over the next lag.
-    v = _lagged_change(np.column_stack([x, y]), lag)
-    moved = np.hypot(v[:, 0], v[:, 1]) * lag > 3.0 * LOCALISATION_NOISE_PX
-    heading = np.where(moved, np.arctan2(v[:, 1], v[:, 0]), np.nan)
-    turn = _wrap(heading[lag:] - heading[:-lag])
     turn = turn[np.isfinite(turn)]
-    span = lag * dt
     if turn.size >= 2:
-        out[prefix + "turn_abs_mean"] = _safe(np.abs(turn).mean() / span)
-        out[prefix + "turn_std"] = _safe(turn.std() / span)
-        out[prefix + "turn_abs_p90"] = _safe(np.percentile(np.abs(turn), 90) / span)
+        out[prefix + "turn_abs_mean"] = _safe(np.abs(turn).mean())
+        out[prefix + "turn_std"] = _safe(turn.std())
+        out[prefix + "turn_abs_p90"] = _safe(np.percentile(np.abs(turn), 90))
     out[prefix + "turn_n_valid"] = float(turn.size)
 
 
 def _trajectory(win: dict[str, np.ndarray], out: dict[str, float], dt: float, lag: int) -> None:
     """Path, spread and turning of the box centroid over this window."""
     if _path(win["cx"], win["cy"], win["speed"], dt, lag, out, ""):
-        _turning(win["cx"], win["cy"], dt, lag, out, "")
+        _turning(win["cx"], win["cy"], win["turn"], out, "")
 
 
 def _pose(win: dict[str, np.ndarray], out: dict[str, float], dt: float, lag: int) -> None:
@@ -424,23 +470,18 @@ def _pose(win: dict[str, np.ndarray], out: dict[str, float], dt: float, lag: int
     )
 
     if _path(win["anchor_x"], win["anchor_y"], win["body_speed"], dt, lag, out, "body_"):
-        _turning(win["anchor_x"], win["anchor_y"], dt, lag, out, "body_")
+        _turning(win["anchor_x"], win["anchor_y"], win["body_turn"], out, "body_")
         net = out["body_net_displacement"]
         body_len = out.get("body_len_mean", np.nan)
         out["body_displacement_per_len"] = _safe(
             net / body_len if np.isfinite(body_len) and body_len > 1e-6 else np.nan
         )
 
-    # Rotation over the lag as for speed, on the unwrapped detected samples.
-    axis = win["body_axis_ang"]
-    idx = np.flatnonzero(np.isfinite(axis))
-    if idx.size >= 2:
-        ang = np.full(axis.shape, np.nan)
-        ang[idx] = np.unwrap(axis[idx])
-        rate = _lagged_change(ang, lag)[:, 0]
-        rate = rate[np.isfinite(rate)]
-        if rate.size:
-            out["body_rotation_speed"] = _safe(np.abs(rate).mean() / dt)
+    # Rotation over the lag as for speed, from the series over the whole track.
+    rate = win["body_rotation"]
+    rate = rate[np.isfinite(rate)]
+    if rate.size:
+        out["body_rotation_speed"] = _safe(np.abs(rate).mean())
 
     # The swing of Base -> Tip against the body; its rate is the beat's, in the wave columns.
     tip = win["tip_ang"]

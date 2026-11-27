@@ -25,6 +25,8 @@ from trackanno.measure.trackseries import (
 TOL = 1e-9
 FPS, DT = 100.0, 0.01
 LAG = kinematic_lag(FPS)                 # 10 frames
+# A rate on frame f reads [f - LAG, f + LAG); a turn reads [f - BEFORE, f + AFTER).
+BEFORE, AFTER = LAG + LAG // 2, 2 * LAG - LAG // 2
 
 # Spectral estimators are out of scope for the series.
 SPECTRAL = ("beat_", "wave_")
@@ -261,9 +263,10 @@ def test_the_series_marks_gaps(gapped_series) -> None:
                                                  "body_axis_ang"]]).all().all())
 
 
-def test_the_speed_needs_two_lags_of_history(gapped_series) -> None:
+def test_the_speed_needs_a_lag_either_side(gapped_series) -> None:
     speed = gapped_series["speed"].to_numpy()
-    assert np.isnan(speed[:2 * LAG - 1]).all() and np.isfinite(speed[2 * LAG - 1])
+    assert np.isnan(speed[:LAG]).all() and np.isfinite(speed[LAG])
+    assert np.isnan(speed[-LAG + 1:]).all() and np.isfinite(speed[-LAG])
 
 
 def test_a_gap_does_not_become_a_step(cfg) -> None:
@@ -277,8 +280,8 @@ def test_a_gap_does_not_become_a_step(cfg) -> None:
     assert np.allclose(speed[finite], V / DT, rtol=1e-6), speed[finite]
     assert np.allclose(body[finite], V / DT, rtol=1e-6)
     # A lag that lost more than half its frames gives no speed.
-    assert np.isnan(speed[86]) and np.isnan(speed[96]), "frames 77-86 keep 3 of 10"
-    assert finite[2 * LAG - 1:].sum() > 0.8 * (n - 2 * LAG + 1)
+    assert np.isnan(speed[77]) and np.isnan(speed[87]), "frames 77-86 keep 3 of 10"
+    assert finite[LAG:n - LAG + 1].sum() > 0.8 * (n - 2 * LAG + 1)
 
 
 def test_the_body_midpoint_needs_both_ends(cfg) -> None:
@@ -410,15 +413,27 @@ def test_the_turn_rate_does_not_move_with_the_window_length(cfg, circle) -> None
     assert max(abs(r - W / DT) for r in rates) < 1e-2, rates
 
 
-def test_a_window_too_short_for_the_lag_has_no_rates(cfg, circle) -> None:
-    rates = ("speed_mean", "immotile_frac", "body_speed_mean", "body_rotation_speed",
-             "path_length", "straightness", "body_path_length")
-    short = aggregate_window(circle, 5, 5 + 2 * LAG - 1, FPS, cfg)
-    assert all(np.isnan(short[k]) for k in rates), {k: short[k] for k in rates}
-    assert np.isfinite(short["net_displacement"]) and np.isfinite(short["radius_gyration"])
-    enough = aggregate_window(circle, 5, 5 + 2 * LAG, FPS, cfg)
-    assert all(np.isfinite(enough[k]) for k in rates)
-    assert np.isnan(enough["turn_abs_mean"]), "a turn needs a third lag"
+RATES = ("speed_mean", "immotile_frac", "body_speed_mean", "body_rotation_speed",
+         "path_length", "straightness", "body_path_length")
+
+
+def test_rates_need_a_lag_of_track_either_side(cfg, circle) -> None:
+    for lo, hi in ((0, LAG), (N - LAG + 1, N)):
+        edge = aggregate_window(circle, lo, hi, FPS, cfg)
+        assert all(np.isnan(edge[k]) for k in RATES), (lo, {k: edge[k] for k in RATES})
+        assert np.isfinite(edge["net_displacement"]) and np.isfinite(edge["radius_gyration"])
+    # A speed reads [f - LAG, f + LAG), the rotation's cubic [f - LAG, f + LAG].
+    for lo, hi in ((0, LAG + 1), (N - LAG - 1, N)):
+        one = aggregate_window(circle, lo, hi, FPS, cfg)
+        assert all(np.isfinite(one[k]) for k in RATES), (lo, {k: one[k] for k in RATES})
+        assert np.isnan(one["turn_abs_mean"]), "a turn reads half a lag further"
+
+
+def test_a_short_window_reads_the_track_around_it(cfg, circle) -> None:
+    short = aggregate_window(circle, 40, 45, FPS, cfg)
+    assert all(np.isfinite(short[k]) for k in RATES), {k: short[k] for k in RATES}
+    assert close(short["turn_abs_mean"], W / DT, 1e-2)
+    assert short["turn_n_valid"] == 5.0
 
 
 def test_closed_forms_hold_at_every_window_length_and_offset(cfg) -> None:
@@ -434,12 +449,15 @@ def test_closed_forms_hold_at_every_window_length_and_offset(cfg) -> None:
                 "aspect_mean": 2.0, "present_frac": 1.0,
                 "radius_gyration": V * np.sqrt((length * length - 1) / 12.0),
             }
-            if length >= 2 * LAG:
+            last = start + length - 1
+            rated = min(last, total - LAG) - max(start, LAG) + 1
+            turned = min(last, total - AFTER) - max(start, BEFORE) + 1
+            if rated > 0:
                 expected.update({"speed_mean": V / DT, "speed_std": 0.0,
                                   "path_length": (length - 1) * V, "straightness": 1.0})
             else:
                 assert np.isnan(got["speed_mean"]) and np.isnan(got["path_length"])
-            if length > 3 * LAG:
+            if turned >= 2:
                 expected["turn_abs_mean"] = 0.0
             for key, want in expected.items():
                 deviation = abs(float(got[key]) - want)
@@ -570,15 +588,17 @@ def test_the_speeds_recover_the_swimming_speed(cfg, v) -> None:
 def test_the_body_rotation_recovers_the_turning_rate(cfg, omega) -> None:
     got = clips(cfg, swimmer(v=50.0, omega=omega, yaw=0.05, amp=0.6)[0])
     rotation = got["body_rotation_speed"]
-    assert abs(rotation.mean() - omega) < 0.03, rotation.tolist()
+    # The floor below adds to a slow turn: 0.23 rad/s at 0.2.
+    assert abs(rotation.mean() - omega) < 0.05, rotation.tolist()
     assert np.abs(rotation - omega).max() < 0.08
 
 
 def test_the_body_rotation_floor(cfg) -> None:
-    # Noise gives 0.03 rad/s; what the lag means leave of the 0.05 rad yaw brings it to 0.07.
+    # Noise gives 0.07 rad/s. The cubic keeps 4% of the 0.05 rad yaw at 23 Hz (4.6 rad/s), 0.17
+    # with the noise 0.18; a wobble on powa7 is about 0.02 rad.
     got = clips(cfg, swimmer(v=50.0, yaw=0.05, amp=0.6)[0])
-    assert got["body_rotation_speed"].mean() < 0.1, got["body_rotation_speed"].tolist()
-    assert clips(cfg, swimmer(v=50.0)[0])["body_rotation_speed"].mean() < 0.05
+    assert got["body_rotation_speed"].mean() < 0.2, got["body_rotation_speed"].tolist()
+    assert clips(cfg, swimmer(v=50.0)[0])["body_rotation_speed"].mean() < 0.08
 
 
 def test_a_noise_free_turning_cell_has_the_closed_form_rates(cfg) -> None:
@@ -641,7 +661,10 @@ def test_a_still_cell_has_no_path_shape(cfg) -> None:
 def test_turning_matches_a_circle(cfg, omega, tol) -> None:
     got = clips(cfg, swimmer(v=50.0, omega=omega)[0])
     assert abs(got["turn_abs_mean"].mean() / omega - 1) < tol, got["turn_abs_mean"].tolist()
-    assert (got["turn_n_valid"] == GT_WINDOW - 3 * LAG + 1).all()
+    valid = got["turn_n_valid"].to_numpy()
+    assert valid[0] == GT_WINDOW - BEFORE, "the first clip starts with the track"
+    assert valid[-1] == GT_WINDOW - AFTER + 1, "the last clip ends with it"
+    assert (valid[1:-1] == GT_WINDOW).all(), "the others read the track around them"
 
 
 @pytest.mark.parametrize("omega", [1.0, 3.0])
@@ -697,15 +720,23 @@ def test_a_swinging_tip_is_recovered(cfg) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# window independence and guards
+# what a window reads, and guards
 # --------------------------------------------------------------------------- #
-def test_window_is_independent_of_the_series_around_it(cfg) -> None:
+def reach(start: int, end: int, lag: int) -> tuple[int, int]:
+    """The frames ``[lo, hi)`` a window ``[start, end)`` reads: those a turn reads, for its first
+    and last frame."""
+    return start - lag - lag // 2, end + 2 * lag - lag // 2 - 1
+
+
+def test_a_window_reads_a_turn_either_side_and_nothing_else(cfg) -> None:
     sub = synthetic_track(300, cfg.n_keypoints, seed=2, drop=(90, 91, 150))
     whole = build_series(sub, cfg, FPS, 0, 300)
     worst, worst_key = 0.0, ""
     for start, length in ((0, 50), (25, 50), (75, 40), (140, 60), (250, 50), (12, 7)):
-        window = sub[(sub["frame"] >= start) & (sub["frame"] < start + length)]
-        alone = build_series(window, cfg, FPS, start, length)
+        lo, hi = reach(start, start + length, LAG)
+        lo, hi = max(lo, 0), min(hi, 300)
+        window = sub[(sub["frame"] >= lo) & (sub["frame"] < hi)]
+        alone = build_series(window, cfg, FPS, lo, hi - lo)
         a = aggregate_window(whole, start, start + length, FPS, cfg)
         b = aggregate_window(alone, start, start + length, FPS, cfg)
         for key, value in diff_features(a, b).items():
@@ -758,7 +789,8 @@ def test_spec_covers_every_column(cfg) -> None:
 # real data
 # --------------------------------------------------------------------------- #
 def regress_project(root: Path) -> tuple[int, dict] | None:
-    """Whole-track versus clip-alone features for every clip of a prepared project."""
+    """Whole-track features against those from the frames :func:`reach` gives, for every clip of
+    a prepared project."""
     config = root / "config.yaml"
     if not config.exists():
         return None
@@ -776,7 +808,10 @@ def regress_project(root: Path) -> tuple[int, dict] | None:
             if tdf is None:
                 continue
             f_start, f_end = int(spec.f_start), int(spec.f_end)
-            sub = tdf[(tdf["frame"] >= f_start) & (tdf["frame"] < f_end)].sort_values("frame")
+            lo, hi = reach(f_start, f_end, kinematic_lag(fps))
+            lo = max(lo, min(int(tdf["frame"].min()), f_start))
+            hi = min(hi, max(int(tdf["frame"].max()) + 1, f_end))
+            sub = tdf[(tdf["frame"] >= lo) & (tdf["frame"] < hi)].sort_values("frame")
             if sub.empty:
                 continue
             key = int(spec.track_id)
@@ -784,7 +819,7 @@ def regress_project(root: Path) -> tuple[int, dict] | None:
                 cache[key] = track_series(tdf, man, spec.track_id, cfg, fps)
             whole = aggregate_window(cache[key], f_start, f_end, fps, cfg)
             alone = aggregate_window(
-                build_series(sub, cfg, fps, f_start, f_end - f_start), f_start, f_end, fps, cfg)
+                build_series(sub, cfg, fps, lo, hi - lo), f_start, f_end, fps, cfg)
             accumulate(stats, diff_features(whole, alone))
             n += 1
     return (n, stats) if n else None
@@ -799,7 +834,7 @@ def test_real_projects(roots: list[Path]) -> None:
             continue
         n, stats = result
         failed = report(stats, n, str(root))
-        assert not failed, f"{root.name}: columns depend on the surrounding track: {failed}"
+        assert not failed, f"{root.name}: columns read past a turn either side: {failed}"
         total += n
         for key, entry in stats.items():
             merged = pooled.setdefault(key, {"max": 0.0, "over": 0})
