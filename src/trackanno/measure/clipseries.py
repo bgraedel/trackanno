@@ -144,7 +144,8 @@ class ClipSeries:
         if not self.cfg.is_pose or f"kp_x_{n - 1}" not in rows.columns:
             raise ValueError("no keypoints in tracks.parquet")
         if self.cfg.centerline.enabled and not self.um_per_px:
-            raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um")
+            raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
+                             "nd2.pixel_size_um")
         return rows
 
     def _beats(self, track_id: int) -> pd.DataFrame:

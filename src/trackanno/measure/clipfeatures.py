@@ -12,6 +12,7 @@ import pandas as pd
 
 from ..annotate.clips import MANIFEST_FILE, TRACKS_FILE
 from ..config import FIXED_SETTINGS, Config
+from ..video.movies import pixel_size_um
 from . import embeddings as emb
 
 # Frames between spectral estimates, and the support of the wave_flow columns.
@@ -159,7 +160,8 @@ def window_features(
             whole_trace=not cfg.centerline.enabled,
         )
         if cfg.centerline.enabled and not um_per_px:
-            raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um")
+            raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
+                             "nd2.pixel_size_um")
         beats = instantaneous.track_beat_series(
             tdf, cfg.n_keypoints, fps, um_per_px=um_per_px if cfg.centerline.enabled else None)
 
@@ -243,7 +245,7 @@ def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
         codes = movie_codes(cfg, work / movie_id, tracks, inputs)
         movie = json.loads((work / movie_id / "cache.json").read_text())["movie"]
         fps = float(movie["fps"])
-        um_per_px = movie.get("pixel_size_um") or cfg.tiff.pixel_size_um
+        um_per_px = pixel_size_um(cfg, movie)
         by_track = {t: df for t, df in tracks.groupby("track_id", sort=False)}
 
         by_spec: dict[int, list] = {}
@@ -350,7 +352,7 @@ def feature_cache_key(cfg: Config) -> str:
         "spectral": [_plain(cfg.spectral), SPECTRAL_HOP, FLOW_FRAMES],
         "fixed": {k: v for k, v in FIXED_SETTINGS.items() if k.startswith("clips.")},
         "pose": [bool(cfg.is_pose), int(cfg.n_keypoints), bool(cfg.centerline.enabled),
-                 cfg.tiff.pixel_size_um],
+                 cfg.tiff.pixel_size_um, cfg.nd2.pixel_size_um],
         "detector_features": bool(cfg.features.enabled),
         "suggest": {
             "pca_components": int(emb.PCA_COMPONENTS),

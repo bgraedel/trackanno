@@ -119,6 +119,7 @@ PROJECT_VALUES = {
     "tiling.overlap": 0.4, "tiling.merge_iou": 0.65,
     "suggest.iterations": 1500, "suggest.depth": 8, "suggest.learning_rate": 0.05,
     "suggest.l2_leaf_reg": 4.0, "predict.min_frames": 10, "ui.kymo_sign": "raw",
+    "nd2.fps": 50.0, "nd2.pixel_size_um": 0.65,
 }
 
 

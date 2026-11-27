@@ -373,6 +373,14 @@ class Paths(_Section):
                                "Which files in the video folder are movies.")
 
 
+def _auto_pixel_size(value, where: str) -> float | str:
+    """``auto``, or a positive number in um."""
+    if isinstance(value, str) and value.strip() in ("", "auto"):
+        return "auto"
+    out = _pixel_size(value, where)
+    return "auto" if out is None else out
+
+
 @dataclass
 class ND2Options(_Section):
     NAME: ClassVar[str] = "nd2"
@@ -382,8 +390,10 @@ class ND2Options(_Section):
                         choices=("max", "mean", "min"))
     positions: str | list[int] = knob("all", "'all', or a list of positions; each is a movie.",
                                       special=("all",))
-    fps: float | str = knob("auto", "Frame rate; auto reads it from the file.",
-                            special=("auto",), min=0)
+    fps: float | str = knob("auto", "Frame rate; auto reads it from the file, a number "
+                            "overrides it.", special=("auto",), min=0)
+    pixel_size_um: float | str = knob("auto", "Pixel size in um; auto reads it from the file, "
+                                      "a number overrides it.", parse=_auto_pixel_size)
 
 
 def _pixel_size(value, where: str) -> float | None:

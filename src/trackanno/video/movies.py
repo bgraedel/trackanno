@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -24,6 +24,7 @@ __all__ = [
     "Normalizer",
     "discover_movies",
     "open_movie",
+    "pixel_size_um",
 ]
 
 
@@ -554,6 +555,21 @@ def discover_movies(cfg: Config, only: list[str] | None = None) -> list[MovieSou
             f"unknown movie id(s) {sorted(missing)}; available: {', '.join(sorted(seen))}"
         )
     return selected
+
+
+def pixel_size_um(cfg: Config, movie: dict) -> float | None:
+    """A prepared movie's pixel size in um from its header ``movie``: for an ND2,
+    ``nd2.pixel_size_um`` or else the file's; for a TIFF, ``tiff.pixel_size_um``."""
+    source = str(movie.get("source_file", ""))
+    if not source:
+        return movie.get("pixel_size_um") or cfg.tiff.pixel_size_um
+    if source.lower().endswith(".nd2"):
+        override = cfg.nd2.pixel_size_um
+        if not isinstance(override, str):
+            return float(override)
+        found = movie.get("pixel_size_um")
+        return float(found) if found else None
+    return cfg.tiff.pixel_size_um
 
 
 def open_movie(cfg: Config, movie_id: str) -> MovieSource:

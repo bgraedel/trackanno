@@ -78,7 +78,8 @@ built-in default, the presets, then saved templates.
 
 Four tabs:
 
-* **Basics**: paths, TIFF frame rate, detection task and device, minimum track
+* **Basics**: paths, frame rate and pixel size (for TIFF; for ND2 they override
+  the file), detection task and device, minimum track
   length, clip length and the detected frames a clip needs, stride, window mode,
   crop follow and padding, playback fps, annotator.
 * **Labels**: the category button editor.

@@ -139,5 +139,34 @@ def test_an_axis_index_that_does_not_exist_is_refused(root, kwargs, position):
                  _file=FakeND2File(SIZES))
 
 
+def test_the_pixel_size_comes_from_the_config_or_the_nd2():
+    from types import SimpleNamespace
+
+    from trackanno.video.movies import pixel_size_um
+
+    cfg = SimpleNamespace(nd2=SimpleNamespace(pixel_size_um="auto"),
+                          tiff=SimpleNamespace(pixel_size_um=0.5))
+    nd2 = {"source_file": "a/b.ND2", "pixel_size_um": 0.325}
+    tif = {"source_file": "a/b.tif", "pixel_size_um": 0.9}
+    assert pixel_size_um(cfg, nd2) == 0.325, "auto reads the file"
+    assert pixel_size_um(cfg, tif) == 0.5, "a TIFF takes the config, not the value cut with it"
+    assert pixel_size_um(cfg, {**nd2, "pixel_size_um": None}) is None
+    cfg.nd2.pixel_size_um = 0.65
+    assert pixel_size_um(cfg, nd2) == 0.65, "a number overrides the file"
+    assert pixel_size_um(cfg, {**nd2, "pixel_size_um": None}) == 0.65
+
+
+@pytest.mark.parametrize("given,loaded", [("auto", "auto"), ("", "auto"), (0.65, 0.65)])
+def test_the_nd2_pixel_size_is_auto_or_a_number(tmp_path, given, loaded):
+    from trackanno.config import ConfigError, load_config
+    from trackanno.project import create_project, write_config
+
+    path = create_project(tmp_path / "px")
+    write_config(path, {"nd2.pixel_size_um": given})
+    assert load_config(path).nd2.pixel_size_um == loaded
+    with pytest.raises(ConfigError, match="nd2.pixel_size_um"):
+        write_config(path, {"nd2.pixel_size_um": -1})
+
+
 def test_no_timing_metadata_means_no_fps():
     assert _nd2_fps(FakeND2File(SIZES, period_ms=None)) is None

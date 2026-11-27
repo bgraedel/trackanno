@@ -16,7 +16,8 @@ nd2:
   channel: 0          # channel index, or its name (e.g. "BF")
   z: 0                # z index, or max | mean | min for a projection
   positions: all      # all, or a list like [0, 2, 5]; each is a movie
-  fps: auto           # frame rate; auto reads it from the file
+  fps: auto           # frame rate; auto reads it from the file, a number overrides it
+  pixel_size_um: auto # pixel size in um; auto reads it from the file, a number overrides it
 
 
 # --- TIFF reading -------------------------------------------------------------

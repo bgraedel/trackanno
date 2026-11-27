@@ -79,7 +79,8 @@ The beat read in every frame, so a switch of beat type shows within a few frames
 across a 0.75 s window. Each frame's flagellum is the spline through the keypoints, smoothed with
 a fixed cutoff: a bend one keypoint segment long keeps half its amplitude. On a centerline
 (`centerline.enabled`) the cutoff is 2 um instead, the same for every cell and magnification,
-which needs the pixel size (`tiff.pixel_size_um` for TIFF). The same smoothing acts
+which needs the pixel size (`tiff.pixel_size_um` for TIFF; an ND2 records it, and
+`nd2.pixel_size_um` overrides it). The same smoothing acts
 on x and y, so unlike the pipeline's it does not depend on the cell's orientation, does not
 straighten a weak beat, and does not depend on magnification. Its tangent angle is taken at 100
 points along 0.9 of that frame's length. A 1 Hz high-pass removes the static shape, then each

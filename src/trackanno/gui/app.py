@@ -26,6 +26,7 @@ from qtpy.QtWidgets import (
 from ..annotate.clips import ClipStore
 from ..config import FIXED_SETTINGS, Config
 from ..infer.agreement import differs, load_cv_predictions
+from ..video.movies import pixel_size_um
 from ..view.overlay import FOLLOW_LABELS, FOLLOW_MODES, build_clip_view
 from ..annotate.store import AnnotationStore
 from ..learn.suggest import Suggester
@@ -892,7 +893,7 @@ class AnnotationWidget(QWidget):
 
         try:
             movie = self.store.header(str(meta["movie_id"])).get("movie", {})
-            um_per_px = float(movie.get("pixel_size_um") or self.cfg.tiff.pixel_size_um or 0)
+            um_per_px = float(pixel_size_um(self.cfg, movie) or 0)
         except (KeyError, TypeError, ValueError):
             um_per_px = 0.0
         if um_per_px <= 0:
@@ -1232,7 +1233,7 @@ class AnnotationWidget(QWidget):
                 raise ValueError(f"no {TRACKS_FILE} for this movie")
             movie = self.store.header(movie_id).get("movie", {})
             source = ClipSeries(self.cfg, pd.read_parquet(path), float(movie["fps"]),
-                                movie.get("pixel_size_um") or self.cfg.tiff.pixel_size_um)
+                                pixel_size_um(self.cfg, movie))
             self._series_sources = {movie_id: source}
         return source
 

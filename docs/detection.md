@@ -176,7 +176,7 @@ centerline:
 
 In the GUI it is a third choice of the task on the Configure page, `pose +
 centerline`, beside `pose` and `detect`; it is saved as the YAML above. Choosing
-it shows both models and the TIFF pixel size under it, and the Keypoints tab then
+it shows both models under it, and the Keypoints tab then
 shows the names the model writes instead of reading the pose model. It needs `timm`
 (`trackanno[centerline]`). Every frame runs the hint detector plus one model
 pass per box, so detection takes much longer. The hint detector is tiled like
@@ -202,6 +202,8 @@ ND2 movies are reduced to one 2D time series:
   (`nd2.positions: all` or a list);
 * `nd2.channel` takes an index or a channel name (`"BF"`);
 * `nd2.z` takes an index, or `max`, `mean` or `min` for a projection;
-* `nd2.fps: auto` reads the frame interval from the file.
+* `nd2.fps` and `nd2.pixel_size_um`: `auto` reads them from the file, a number
+  overrides it.
 
-TIFF carries no frame rate, so set `tiff.fps`.
+TIFF carries no frame rate, so set `tiff.fps`. All four sit together on the Configure
+page under **Frame rate and pixel size**.

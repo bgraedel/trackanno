@@ -16,7 +16,7 @@ NEW_KEYS = {
 # Settings the form's own settings depend on, and the CatBoost parameters, at values a
 # real project sets.
 RESTORED = {
-    "tiff.fps": 200.0, "detection.half": True,
+    "tiff.fps": 200.0, "nd2.fps": 50.0, "nd2.pixel_size_um": 0.65, "detection.half": True,
     "tiling.enabled": False, "tiling.tile": 1280, "tiling.overlap": 0.4, "tiling.merge_iou": 0.65,
     "clips.min_clip_frames": 25, "predict.min_frames": 10, "suggest.context_frames": 30,
     "suggest.model": "hist", "suggest.device": "cpu", "suggest.iterations": 1500,
@@ -48,7 +48,7 @@ def test_every_field_reaches_exactly_one_tab(app) -> None:
     assert set(rendered) == set(defined), (
         f"every field defined reaches a tab: {sorted(set(defined) ^ set(rendered))}")
     assert len(rendered) == len(set(rendered)), "none reaches both"
-    assert 5 < len(basic._widgets) < 20, (
+    assert 5 < len(basic._widgets) < 24, (
         f"the basics tab is still the short list: {len(basic._widgets)}")
     assert len(ConfigForm("all")._widgets) == len(defined), "scope 'all' is both"
 
@@ -67,6 +67,9 @@ def test_every_field_reaches_exactly_one_tab(app) -> None:
             f"the keys that are refused over each other are one group: "
             f"{ {k: group_of[k] for k in coupled}}")
     assert "clips.min_clip_frames" in basic._widgets, "it sits beside the clip length"
+    scale = ["tiff.fps", "tiff.pixel_size_um", "nd2.fps", "nd2.pixel_size_um"]
+    assert all(k in basic._widgets for k in scale), "frame rate and pixel size are basics"
+    assert len({group_of[k] for k in scale}) == 1, "and one group"
 
 
 def test_the_prediction_keys_the_gui_can_break_are_on_it(app, root: Path) -> None:

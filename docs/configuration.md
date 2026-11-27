@@ -16,7 +16,8 @@ value stops the load with a one-line message.
 | `paths.work_dir` | `./work` | clip cache and per-movie tables; keep it local |
 | `paths.csv` | `./annotations.csv` | the annotation log |
 | `paths.patterns` | `*.tif`, `*.tiff`, `*.nd2` | which files are movies |
-| `nd2.channel`, `nd2.z`, `nd2.positions`, `nd2.fps` | `0`, `0`, `all`, `auto` | see [ND2 files](detection.md#nd2-files) |
+| `nd2.channel`, `nd2.z`, `nd2.positions` | `0`, `0`, `all` | see [ND2 files](detection.md#nd2-files) |
+| `nd2.fps`, `nd2.pixel_size_um` | `auto`, `auto` | read from the file; a number overrides it |
 | `tiff.fps`, `tiff.channel` | `100`, `0` | TIFF stores no frame rate |
 | `tiff.pixel_size_um` | empty | TIFF pixel size; needed by a centerline project |
 | `normalize.mode` | `per_frame` | detector input: `per_frame` or `fixed` (one mapping per movie) |

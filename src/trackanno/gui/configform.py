@@ -27,7 +27,7 @@ __all__ = ["ConfigForm", "CategoryEditor", "KeypointEditor", "GROUPS", "FIELDS",
 # The task combo's third choice. Not a value of detection.task: it is written as
 # detection.task: pose plus centerline.enabled: true, the pose model still tracking.
 CENTERLINE_TASK = "pose + centerline"
-CENTERLINE_KEYS = ("centerline.checkpoint", "centerline.hint_model", "tiff.pixel_size_um")
+CENTERLINE_KEYS = ("centerline.checkpoint", "centerline.hint_model")
 # A tristate combo's items and the values they write.
 TRISTATE = {"auto": "auto", "on": True, "off": False}
 
@@ -51,8 +51,16 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
         ("paths.csv", "file", "annotation csv",
          {"filter": "CSV (*.csv);;All files (*)", "save": True}),
     ]),
-    ("Movies", "TIFF files do not record their frame rate; ND2 files do.", [
+    ("Frame rate and pixel size", "Rates, frequencies and the centerline's smoothing "
+     "depend on them. TIFF files do not record them; ND2 files do, and a number here "
+     "overrides the file.", [
         ("tiff.fps", "float", "TIFF frame rate", {"min": 0.01, "max": 100000, "step": 10}),
+        ("tiff.pixel_size_um", "text", "TIFF pixel size (um)", {}),
+        ("nd2.fps", "autonum", "ND2 frame rate",
+         {"numeric": "float", "min": 0.01, "max": 100000, "step": 10, "start": 100.0}),
+        ("nd2.pixel_size_um", "autonum", "ND2 pixel size (um)",
+         {"numeric": "float", "min": 0.001, "max": 1000.0, "step": 0.01, "decimals": 4,
+          "start": 1.0}),
     ]),
     ("Detection", "How animals are found in each frame.", [
         ("detection.task", "task", "task", {}),
@@ -76,7 +84,6 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
          {"filter": "Checkpoints (*.ckpt);;All files (*)"}),
         ("centerline.hint_model", "file", "body and flagellum detector",
          {"filter": "PyTorch weights (*.pt);;All files (*)"}),
-        ("tiff.pixel_size_um", "text", "TIFF pixel size (um)", {}),
     ]),
     ("Tracking", "Linking detections across frames.", [
         ("tracking.backend", "choice", "tracker", {}),
@@ -133,7 +140,8 @@ FIELDS: list[tuple[str, str, str, str, str, dict]] = [
 
 # The settings to decide when setting up a project; the rest go on Advanced.
 BASIC = {
-    "paths.video_dir", "paths.model", "paths.work_dir", "paths.csv", "tiff.fps",
+    "paths.video_dir", "paths.model", "paths.work_dir", "paths.csv",
+    "tiff.fps", "tiff.pixel_size_um", "nd2.fps", "nd2.pixel_size_um",
     "detection.task", "detection.device", *CENTERLINE_KEYS,
     "tracking.min_track_length",
     "clips.frames", "clips.min_clip_frames", "clips.stride", "clips.window_mode",
@@ -384,6 +392,8 @@ class ConfigForm(QScrollArea):
         self._resolve("predict.window_stride", predict.resolved_stride(clips))
         # crop_size depends on the movies, so no value is shown.
         self._resolve("clips.crop_size", None)
+        for key in ("nd2.fps", "nd2.pixel_size_um"):
+            self._resolve(key, None, "from the file")
 
         if stride == frames:
             self.set_status("clips.stride",
@@ -506,6 +516,8 @@ class _AutoField(QWidget):
             self.edit = QSpinBox()
             self.edit.setRange(int(extra.get("min", 0)), int(extra.get("max", 1_000_000)))
             self.edit.setSingleStep(int(extra.get("step", 1)))
+        if "start" in extra:                 # shown when auto is first unticked
+            self.edit.setValue(extra["start"])
         self.edit.valueChanged.connect(self._on_edited)
 
         self.auto = QCheckBox("auto")
