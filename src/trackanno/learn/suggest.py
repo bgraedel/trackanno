@@ -30,9 +30,8 @@ REPORT_FILE = "suggest_report.json"
 # Per labelled clip, the out-of-fold prediction of a model that never saw its movie.
 CV_PREDICTIONS_FILE = "cv_predictions.parquet"
 
-# Boosting hyperparameters shared by both backends; iterations, learning rate
+# Boosting settings shared by both backends; iterations, depth, learning rate
 # and l2_leaf_reg come from ``suggest.*``.
-DEPTH = FIXED_SETTINGS["suggest.depth"]
 BALANCE_CLASSES = FIXED_SETTINGS["suggest.balance_classes"]
 SEED = FIXED_SETTINGS["suggest.seed"]
 # The model stays silent below this cross-validated macro-F1.
@@ -166,7 +165,7 @@ def _build_model(cfg: Config, n_classes: int):
 
             return CatBoostClassifier(
                 **_task_type(cfg),
-                iterations=_iterations(cfg), depth=DEPTH,
+                iterations=_iterations(cfg), depth=int(cfg.suggest.depth),
                 l2_leaf_reg=float(cfg.suggest.l2_leaf_reg), **_learning_rate(cfg),
                 loss_function="MultiClass" if n_classes > 2 else "Logloss",
                 auto_class_weights="Balanced" if BALANCE_CLASSES else None,
@@ -180,7 +179,7 @@ def _build_model(cfg: Config, n_classes: int):
     from sklearn.ensemble import HistGradientBoostingClassifier
 
     return HistGradientBoostingClassifier(
-        max_iter=_iterations(cfg), max_depth=DEPTH,
+        max_iter=_iterations(cfg), max_depth=int(cfg.suggest.depth),
         l2_regularization=float(cfg.suggest.l2_leaf_reg), **_learning_rate(cfg),
         class_weight="balanced" if BALANCE_CLASSES else None,
         early_stopping=False, random_state=SEED,
@@ -218,22 +217,22 @@ def describe_model(cfg: Config, n_classes: int, n_rows: int, n_cols: int) -> str
     """One line naming the estimator and its hyperparameters, for the log."""
     weights = "balanced" if BALANCE_CLASSES else "none"
     iterations, l2 = _iterations(cfg), cfg.suggest.l2_leaf_reg
-    lr = cfg.suggest.learning_rate
+    lr, depth = cfg.suggest.learning_rate, int(cfg.suggest.depth)
     if cfg.suggest.model == "catboost":
         try:
             import catboost
             backend = f"CatBoost {catboost.__version__}"
-            shape = (f"depth {DEPTH} ({2 ** DEPTH} leaves), iterations {iterations}, "
+            shape = (f"depth {depth} ({2 ** depth} leaves), iterations {iterations}, "
                      f"lr {lr}, l2_leaf_reg {l2}")
             loss = "MultiClass" if n_classes > 2 else "Logloss"
             extra = f", loss {loss}, class weights {weights}"
         except ImportError:
             backend = "sklearn HistGradientBoosting (catboost not installed)"
-            shape = f"max_depth {DEPTH}, max_iter {iterations}, lr {lr}, l2 {l2}"
+            shape = f"max_depth {depth}, max_iter {iterations}, lr {lr}, l2 {l2}"
             extra = f", class weights {weights}"
     else:
         backend = "sklearn HistGradientBoosting"
-        shape = f"max_depth {DEPTH}, max_iter {iterations}, lr {lr}, l2 {l2}"
+        shape = f"max_depth {depth}, max_iter {iterations}, lr {lr}, l2 {l2}"
         extra = f", class weights {weights}"
     return (f"{backend}: {shape}{extra}, seed {SEED} | "
             f"{n_rows} clips x {n_cols} features, {n_classes} classes")

@@ -104,21 +104,21 @@ def test_unknown_keys_and_sections_warn(tmp_path: Path) -> None:
 
 
 def test_fixed_settings_load_with_a_warning(tmp_path: Path) -> None:
-    path = _project(tmp_path, **{"detection.iou": 0.5, "suggest.depth": 8,
+    path = _project(tmp_path, **{"detection.iou": 0.5, "suggest.min_macro_f1": 0.6,
                                  "clips.crop_from": "bbox"})
     said = _messages(path)
     assert "detection.iou is no longer configurable; using 0.5" in said
     assert "clips.crop_from is no longer configurable; using 'bbox'" in said
-    loud = [m for m in said if m.startswith("suggest.depth")]
-    assert loud and "NOT the 8" in loud[0]
+    loud = [m for m in said if m.startswith("suggest.min_macro_f1")]
+    assert loud and "NOT the 0.6" in loud[0]
 
 
 # Values real projects set away from the defaults; each must take effect.
 PROJECT_VALUES = {
     "detection.imgsz": 1280, "detection.half": True,
     "tiling.overlap": 0.4, "tiling.merge_iou": 0.65,
-    "suggest.iterations": 1500, "suggest.learning_rate": 0.05, "suggest.l2_leaf_reg": 4.0,
-    "predict.min_frames": 10, "ui.kymo_sign": "raw",
+    "suggest.iterations": 1500, "suggest.depth": 8, "suggest.learning_rate": 0.05,
+    "suggest.l2_leaf_reg": 4.0, "predict.min_frames": 10, "ui.kymo_sign": "raw",
 }
 
 
@@ -148,11 +148,11 @@ def test_project_tuned_settings_are_honoured(tmp_path: Path) -> None:
         2000, 2000, cfg.tiling.tile, 0.4)
     params = _build_model(cfg, 3).get_params()
     if "iterations" in params:
-        assert (params["iterations"], params["learning_rate"], params["l2_leaf_reg"]) \
-            == (1500, 0.05, 4.0)
+        assert (params["iterations"], params["depth"], params["learning_rate"],
+                params["l2_leaf_reg"]) == (1500, 8, 0.05, 4.0)
     else:
-        assert (params["max_iter"], params["learning_rate"],
-                params["l2_regularization"]) == (1500, 0.05, 4.0)
+        assert (params["max_iter"], params["max_depth"], params["learning_rate"],
+                params["l2_regularization"]) == (1500, 8, 0.05, 4.0)
 
 
 def test_old_kymo_sign_maps_to_canonical(tmp_path: Path) -> None:

@@ -55,7 +55,6 @@ FIXED_SETTINGS: dict[str, Any] = {
     "suggest.min_macro_f1": 0.45,
     "suggest.seed": 0,
     "suggest.audit_seed": 12345,
-    "suggest.depth": 6,
     "suggest.balance_classes": True,
     "suggest.select_batch_size": 20,
     "suggest.audit_visible": False,
@@ -668,6 +667,7 @@ class Suggest(_Section):
     select_rule: str = knob("off", "off keeps the shuffle; margin asks about the least "
                             "certain clips first.", choices=("off", "margin"))
     iterations: int = knob(1000, "Boosting rounds per fit.", min=1)
+    depth: int = knob(6, "Depth of each tree; CatBoost allows 1 to 16.", min=1, max=16)
     learning_rate: float | str = knob("auto", "Boosting step size; auto lets the estimator "
                                       "choose.", special=("auto",), min=0.0)
     l2_leaf_reg: float = knob(3.0, "L2 regularisation of the leaf values.", min=0.0)

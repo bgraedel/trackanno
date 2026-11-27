@@ -401,6 +401,28 @@ is left untouched.</p>
         values = {**self.form.current(), **self.advanced.current()}
         self.form.show_resolved(values)
         self.advanced.show_resolved(values)
+        self._paint_groups(values)
+
+    def _paint_groups(self, values: dict) -> None:
+        """Grey out the feature groups that the task and context frames on screen rule out."""
+        picker = self.advanced._widgets.get("suggest.feature_groups")
+        if picker is None or self.cfg is None:
+            return
+        from dataclasses import replace
+
+        from ...measure.clipfeatures import available_groups
+
+        cfg = self.cfg
+        try:
+            cfg = replace(
+                cfg,
+                detection=replace(cfg.detection,
+                                  task=values.get("detection.task", cfg.detection.task)),
+                suggest=replace(cfg.suggest, context_frames=int(
+                    values.get("suggest.context_frames", cfg.suggest.context_frames))))
+        except (TypeError, ValueError):
+            pass
+        picker.set_available(available_groups(cfg))
 
     def on_project(self) -> None:
         if not self.bg_running("keypoints"):
@@ -450,11 +472,7 @@ is left untouched.</p>
         marks = {**warnings, **self.form.problems(), **self.advanced.problems()}
         self.form.mark(marks)
         self.advanced.mark(marks)
-        picker = self.advanced._widgets.get("suggest.feature_groups")
-        if picker is not None and self.cfg is not None:
-            from ...measure.clipfeatures import available_groups
-
-            picker.set_available(available_groups(self.cfg))
+        self._paint_groups({**self.form.current(), **self.advanced.current()})
         self.pose_row.setVisible(bool(self.cfg and self.cfg.needs_keypoints))
         self.tabs.setTabEnabled(self.KEYPOINT_TAB, bool(self.cfg and self.cfg.is_pose))
         self._paint_centerline()

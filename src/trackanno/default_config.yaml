@@ -129,6 +129,7 @@ suggest:
   min_confidence: 0.0   # hide suggestions below this confidence
   select_rule: "off"    # off keeps the shuffle | margin: least certain clips first
   iterations: 1000      # boosting rounds per fit
+  depth: 6              # depth of each tree; CatBoost allows 1 to 16
   learning_rate: auto   # boosting step size; auto lets the estimator choose
   l2_leaf_reg: 3.0      # L2 regularisation of the leaf values
 

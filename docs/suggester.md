@@ -117,7 +117,7 @@ limits are in [measurements.md](measurements.md).
 | `suggest.audit_fraction` | `0.10` | share of tracks held out |
 | `suggest.min_confidence` | `0.0` | hide suggestions below this |
 | `suggest.select_rule` | `"off"` | `off` or `margin` ([clip order](annotation.md#clip-order)) |
-| `suggest.iterations`, `suggest.learning_rate`, `suggest.l2_leaf_reg` | `1000`, `auto`, `3.0` | estimator settings |
+| `suggest.iterations`, `suggest.depth`, `suggest.learning_rate`, `suggest.l2_leaf_reg` | `1000`, `6`, `auto`, `3.0` | estimator settings |
 
 ## Repairing orphaned labels
 

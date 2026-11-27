@@ -13,6 +13,16 @@ NEW_KEYS = {
     "predict.min_bout_frames": 10,
 }
 
+# Settings the form's own settings depend on, and the CatBoost parameters, at values a
+# real project sets.
+RESTORED = {
+    "tiff.fps": 200.0, "detection.half": True,
+    "tiling.enabled": False, "tiling.tile": 1280, "tiling.overlap": 0.4, "tiling.merge_iou": 0.65,
+    "clips.min_clip_frames": 25, "predict.min_frames": 10, "suggest.context_frames": 30,
+    "suggest.model": "hist", "suggest.device": "cpu", "suggest.iterations": 1500,
+    "suggest.depth": 8, "suggest.learning_rate": 0.05, "suggest.l2_leaf_reg": 4.0,
+}
+
 
 def _raw(values: dict) -> dict:
     """Dotted keys back into the nested shape ``ConfigForm.load`` reads."""
@@ -28,7 +38,7 @@ def test_every_field_reaches_exactly_one_tab(app) -> None:
     from trackanno.gui.configform import FIELDS, GROUPS, ConfigForm
 
     defined = [f"{section}.{key}" for section, key, *_ in FIELDS]
-    assert 25 <= len(defined) <= 36, f"the form stays short: {len(defined)}"
+    assert 25 <= len(defined) <= 52, f"the form stays short: {len(defined)}"
     assert all(tip for *_, tip, _e in FIELDS), "every field has help from the schema"
     assert len(defined) == len(set(defined)), (
         f"no field is defined twice: {sorted({d for d in defined if defined.count(d) > 1})}")
@@ -51,9 +61,12 @@ def test_every_field_reaches_exactly_one_tab(app) -> None:
 
     # Keys the loader refuses over each other share one group.
     group_of = {dotted: title for title, _b, rows in GROUPS for dotted, *_ in rows}
-    coupled = ["predict.window_stride", "predict.min_bout_frames"]
-    assert len({group_of[k] for k in coupled}) == 1, (
-        f"the keys that are refused over each other are one group: { {k: group_of[k] for k in coupled}}")
+    for coupled in (["predict.window_stride", "predict.min_bout_frames"],
+                    ["clips.frames", "clips.min_clip_frames"]):
+        assert len({group_of[k] for k in coupled}) == 1, (
+            f"the keys that are refused over each other are one group: "
+            f"{ {k: group_of[k] for k in coupled}}")
+    assert "clips.min_clip_frames" in basic._widgets, "it sits beside the clip length"
 
 
 def test_the_prediction_keys_the_gui_can_break_are_on_it(app, root: Path) -> None:
@@ -164,6 +177,33 @@ def test_leaving_auto_starts_from_the_number_it_stood_for(default_form) -> None:
     assert form.current()["predict.window_stride"] == 37
     window.auto.setChecked(True)
     assert form.current()["predict.window_stride"] == "auto", "ticking it back writes the word"
+
+
+def test_the_restored_settings_round_trip_and_load(app, root: Path) -> None:
+    """Each restored field writes what it shows, and the loader takes it."""
+    from trackanno.config import load_config
+    from trackanno.gui.configform import ConfigForm
+    from trackanno.project import create_project, write_config
+
+    form = ConfigForm("all")
+    form.load(_raw({**RESTORED, "clips.frames": 25, "clips.stride": 25}))
+    values = form.current()
+    for dotted, value in RESTORED.items():
+        assert values[dotted] == value, f"{dotted} round-trips: {values.get(dotted)!r}"
+    tiling = form._widgets["tiling.enabled"]
+    for text, value in (("auto", "auto"), ("on", True), ("off", False)):
+        tiling.setCurrentText(text)
+        assert form.current()["tiling.enabled"] == value, text
+        form.load(_raw({"tiling.enabled": value}))
+        assert tiling.currentText() == text, f"{value!r} shows as {tiling.currentText()!r}"
+
+    path = create_project(root / "restored")
+    write_config(path, {**{k: values[k] for k in RESTORED}, "clips.frames": 25,
+                        "clips.stride": 25, "suggest.feature_groups": ["kinematic", "context"]})
+    cfg = load_config(path)
+    for dotted, value in RESTORED.items():
+        section, _, key = dotted.partition(".")
+        assert getattr(getattr(cfg, section), key) == value, dotted
 
 
 def test_a_fixed_set_of_values_is_never_free_text(app) -> None:
@@ -476,6 +516,20 @@ def test_ticking_the_new_group_first_swaps_groups(app, picker) -> None:
         groups._boxes[name].setChecked(False)
     app.processEvents()
     assert "kinematic" in groups.value(), groups.value()
+
+
+def test_context_frames_free_the_context_group_at_once(app, picker) -> None:
+    from trackanno.config import load_config
+
+    page, groups, path = picker
+    assert not groups._boxes["context"].isEnabled(), "no context frames yet"
+    page.advanced._widgets["suggest.context_frames"].setValue(30)
+    app.processEvents()
+    assert groups._boxes["context"].isEnabled(), "before the save"
+    groups._boxes["context"].setChecked(True)
+    assert page.save() and not page.banner.isVisible()
+    cfg = load_config(path)
+    assert cfg.suggest.context_frames == 30 and "context" in cfg.suggest.feature_groups
 
 
 def test_a_group_this_project_cannot_compute_is_flagged(app, picker) -> None:

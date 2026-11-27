@@ -78,13 +78,16 @@ built-in default, the presets, then saved templates.
 
 Four tabs:
 
-* **Basics**: paths, detection task and device, minimum track length, clip
-  length, stride, window mode, crop follow and padding, playback fps, annotator.
+* **Basics**: paths, TIFF frame rate, detection task and device, minimum track
+  length, clip length and the detected frames a clip needs, stride, window mode,
+  crop follow and padding, playback fps, annotator.
 * **Labels**: the category button editor.
 * **Keypoints**: the pose keypoint table (`detection.task: pose` only).
-* **Advanced**: the other form fields, for example confidence, tracker, border
-  margin, crop size, intensity mapping, auto-advance, suggester and prediction
-  settings.
+* **Advanced**: the other form fields, for example confidence, tiling, tracker,
+  border margin, crop size, intensity mapping, auto-advance, the feature groups and
+  context frames, the classifier's settings (model, device, iterations, depth,
+  learning rate, L2) and prediction settings. The feature groups follow the task
+  and context frames on screen.
 
 Edits stay in the form until **Save**, which writes only the keys that changed
 back into `config.yaml` in place, keeping every comment. **Revert** reloads the

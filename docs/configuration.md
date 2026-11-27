@@ -66,7 +66,7 @@ navigation keys but allows `,`, `.` and `m`.
 ## Fixed settings and view toggles
 
 Settings that are not configurable live as constants in `FIXED_SETTINGS` in
-`src/trackanno/config.py` (for example `suggest.depth`,
+`src/trackanno/config.py` (for example `suggest.balance_classes`,
 `suggest.min_macro_f1`, `clips.smooth_window`, `ui.resume`). A config that
 sets one loads with a warning naming the value in use.
 

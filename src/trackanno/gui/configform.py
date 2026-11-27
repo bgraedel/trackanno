@@ -28,6 +28,8 @@ __all__ = ["ConfigForm", "CategoryEditor", "KeypointEditor", "GROUPS", "FIELDS",
 # detection.task: pose plus centerline.enabled: true, the pose model still tracking.
 CENTERLINE_TASK = "pose + centerline"
 CENTERLINE_KEYS = ("centerline.checkpoint", "centerline.hint_model", "tiff.pixel_size_um")
+# A tristate combo's items and the values they write.
+TRISTATE = {"auto": "auto", "on": True, "off": False}
 
 
 def _options(dotted: str, extra: dict) -> list[str]:
@@ -49,6 +51,9 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
         ("paths.csv", "file", "annotation csv",
          {"filter": "CSV (*.csv);;All files (*)", "save": True}),
     ]),
+    ("Movies", "TIFF files do not record their frame rate; ND2 files do.", [
+        ("tiff.fps", "float", "TIFF frame rate", {"min": 0.01, "max": 100000, "step": 10}),
+    ]),
     ("Detection", "How animals are found in each frame.", [
         ("detection.task", "task", "task", {}),
         ("detection.device", "choice", "compute device",
@@ -56,6 +61,14 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
         ("detection.conf", "float", "confidence", {"step": 0.05}),
         ("detection.batch", "int", "batch", {"max": 64}),
         ("detection.imgsz", "int", "inference size", {"max": 4096, "step": 32}),
+        ("detection.half", "bool", "fp16 inference", {}),
+    ]),
+    ("Tiling", "How a large frame is cut into tiles for the detector, and the tiles' boxes "
+     "merged.", [
+        ("tiling.enabled", "tristate", "tile the frame", {}),
+        ("tiling.tile", "int", "tile size", {"max": 8192, "step": 32}),
+        ("tiling.overlap", "float", "tile overlap", {"step": 0.05}),
+        ("tiling.merge_iou", "float", "merge IoU", {"step": 0.05}),
     ]),
     ("Centerline", "Task pose + centerline: a model traces the whole flagellum after the "
      "pose model has tracked the cells.", [
@@ -74,6 +87,7 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
     ]),
     ("Clips", "The clips cut from each track, and how they are cropped.", [
         ("clips.frames", "int", "clip length", {"max": 10000}),
+        ("clips.min_clip_frames", "int", "min detected frames", {"max": 10000}),
         ("clips.stride", "int", "stride", {"max": 10000}),
         ("clips.window_mode", "choice", "how much to cut", {}),
         ("clips.follow", "choice", "crop follows", {}),
@@ -90,13 +104,24 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
     ("Suggestions", "A classifier trained on your labels, shown beside the clip.", [
         ("suggest.enabled", "bool", "suggest labels", {}),
         ("suggest.feature_groups", "groups", "features the model may use", {}),
+        ("suggest.context_frames", "int", "context frames", {"max": 100000, "step": 10}),
         ("suggest.min_confidence", "float", "minimum confidence", {"step": 0.05}),
         ("suggest.audit_fraction", "float", "audit holdout", {"step": 0.05}),
         ("suggest.select_rule", "choice", "choose the next clip by", {}),
     ]),
+    ("Model fitting", "The classifier behind the suggestions and bulk labelling.", [
+        ("suggest.model", "choice", "classifier", {}),
+        ("suggest.device", "choice", "fit on", {}),
+        ("suggest.iterations", "int", "boosting rounds", {"max": 100000, "step": 100}),
+        ("suggest.depth", "int", "tree depth", {}),
+        ("suggest.learning_rate", "autonum", "learning rate",
+         {"numeric": "float", "min": 0.001, "max": 1.0, "step": 0.01, "decimals": 3}),
+        ("suggest.l2_leaf_reg", "float", "L2 regularisation", {"max": 100.0, "step": 0.5}),
+    ]),
     ("Bulk labelling", "How the model labels every frame and cuts it into bouts.", [
         ("predict.window_stride", "autonum", "window stride", {"max": 100000}),
         ("predict.min_bout_frames", "int", "shortest bout", {"max": 100000}),
+        ("predict.min_frames", "int", "detections a window needs", {"max": 100000}),
     ]),
 ]
 
@@ -108,10 +133,11 @@ FIELDS: list[tuple[str, str, str, str, str, dict]] = [
 
 # The settings to decide when setting up a project; the rest go on Advanced.
 BASIC = {
-    "paths.video_dir", "paths.model", "paths.work_dir", "paths.csv",
+    "paths.video_dir", "paths.model", "paths.work_dir", "paths.csv", "tiff.fps",
     "detection.task", "detection.device", *CENTERLINE_KEYS,
     "tracking.min_track_length",
-    "clips.frames", "clips.stride", "clips.window_mode", "clips.follow", "clips.pad",
+    "clips.frames", "clips.min_clip_frames", "clips.stride", "clips.window_mode",
+    "clips.follow", "clips.pad",
     "ui.fps", "ui.annotator",
 }
 
@@ -239,7 +265,8 @@ class ConfigForm(QScrollArea):
 
     def _make_widget(self, dotted: str, kind: str, extra: dict) -> QWidget:
         meta = meta_for(dotted)
-        bounds = {"min": meta.get("min"), "max": extra.get("max", meta.get("max"))}
+        bounds = {"min": extra.get("min", meta.get("min")),
+                  "max": extra.get("max", meta.get("max"))}
         if meta.get("below") is not None and bounds["max"] is None:
             bounds["max"] = meta["below"] - 0.01
         bounds = {k: v for k, v in bounds.items() if v is not None}
@@ -252,6 +279,11 @@ class ConfigForm(QScrollArea):
             widget = QComboBox()
             widget.addItems(_options(dotted, extra))
             widget.setEditable(not meta.get("choices"))
+            widget.currentTextChanged.connect(self.changed)
+            return widget
+        if kind == "tristate":
+            widget = QComboBox()
+            widget.addItems(list(TRISTATE))
             widget.currentTextChanged.connect(self.changed)
             return widget
         if kind == "task":
@@ -317,6 +349,8 @@ class ConfigForm(QScrollArea):
                 widget.setChecked(bool(value))
             elif kind in ("choice", "task"):
                 widget.setCurrentText(str(value))
+            elif kind == "tristate":
+                widget.setCurrentText(next((t for t, v in TRISTATE.items() if v == value), "auto"))
             elif kind == "int":
                 widget.setValue(int(value))
             elif kind == "float":
@@ -438,6 +472,8 @@ class ConfigForm(QScrollArea):
                 out[dotted] = bool(widget.isChecked())
             elif kind == "choice":
                 out[dotted] = widget.currentText().strip()
+            elif kind == "tristate":
+                out[dotted] = TRISTATE[widget.currentText()]
             elif kind == "task":
                 on = widget.currentText() == CENTERLINE_TASK
                 out[dotted] = "pose" if on else widget.currentText().strip()
