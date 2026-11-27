@@ -223,6 +223,22 @@ QComboBox::down-arrow {{
     width: 9px; height: 6px;
     margin-right: 8px;
 }}
+/* The show menu button of the annotation top bar. */
+QToolButton#showButton {{
+    background: {t['raised']};
+    color: {t['text']};
+    border: 1px solid {t['border_hi']};
+    border-radius: {RADIUS}px;
+    padding: 6px 26px 6px 10px;
+}}
+QToolButton#showButton:hover {{ border-color: {t['accent']}; }}
+QToolButton#showButton::menu-indicator {{
+    image: url("{t['_arrow_down']}");
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 9px; height: 6px;
+    right: 9px;
+}}
 QHeaderView::down-arrow {{ image: url("{t['_arrow_down']}"); width: 9px; height: 6px; }}
 QHeaderView::up-arrow {{ image: url("{t['_arrow_up']}"); width: 9px; height: 6px; }}
 QComboBox QAbstractItemView {{

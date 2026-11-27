@@ -6,6 +6,7 @@ Every label is written to the CSV at once, so a session resumes after a crash.
 from __future__ import annotations
 
 import json
+import math
 import time
 
 from qtpy.QtCore import QEvent, Qt, QTimer, Signal
@@ -17,8 +18,9 @@ except ImportError:  # pragma: no cover
     from qtpy.QtWidgets import QShortcut
 
 from qtpy.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QProgressBar, QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QSizePolicy, QSplitter, QStackedWidget, QToolButton,
+    QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from ..annotate.clips import ClipStore
@@ -32,6 +34,7 @@ from .panels import CategoryPanel, MetadataPanel
 from .prefetch import Prefetcher
 from .theme import compact_button
 from .kymograph import KymographView
+from .series import SeriesView
 from .viewer import SimpleViewer, follow_combo
 from .viewprefs import load_view, save_view
 
@@ -44,7 +47,6 @@ LOOP = FIXED_SETTINGS["ui.loop"]
 PREFETCH = FIXED_SETTINGS["ui.prefetch"]                # clips read ahead
 RESUME = FIXED_SETTINGS["ui.resume"]                    # or "last_position"
 SHUFFLE_SEED = FIXED_SETTINGS["ui.shuffle_seed"]
-SHOW_KYMOGRAPH = FIXED_SETTINGS["ui.show_kymograph"]
 KYMO_SMOOTH_PX = FIXED_SETTINGS["ui.kymo_smooth_px"]    # centreline fit tolerance
 SELECT_BATCH_SIZE = FIXED_SETTINGS["suggest.select_batch_size"]
 AUDIT_VISIBLE = FIXED_SETTINGS["suggest.audit_visible"]  # say when a clip is held out
@@ -81,6 +83,7 @@ class AnnotationWidget(QWidget):
         self.show_context = view["show_context_tracks"]
         self.show_skeleton = view["show_skeleton"]
         self.show_contrast = view["show_contrast"]
+        self.show_kymograph = view["show_kymograph"]
         self.follow = view["follow"] if view["follow"] in FOLLOW_MODES else "centred"
         self.zoom = float(min(max(view["view_zoom"], ZOOM_STEPS[0]), ZOOM_STEPS[-1]))
         self._saved_contrast = (view["contrast"], view["gamma"])
@@ -101,6 +104,11 @@ class AnnotationWidget(QWidget):
         self.suggester = Suggester(cfg) if cfg.suggest.enabled else None
         # Selector records by clip_id.
         self._served: dict[str, dict] = {}
+
+        self.metrics_window = None
+        # The column plotted under the clip in place of the kymograph, and each movie's tracks.
+        self.series_column = ""
+        self._series_sources: dict = {}
 
         self.order: list[int] = list(range(len(store)))
         self.position = 0
@@ -157,31 +165,35 @@ class AnnotationWidget(QWidget):
         )
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
 
-        self.overlay_box = QCheckBox("marker (o)")
-        self.overlay_box.setToolTip("Outline the animal this clip follows.")
-        self.overlay_box.setChecked(self.show_overlay)
-        self.overlay_box.setFocusPolicy(Qt.NoFocus)
-        self.overlay_box.stateChanged.connect(self._on_overlay_toggled)
+        # The show menu: ticking an item leaves the menu open.
+        self.show_menu = QMenu(self)
+        pose = self.cfg.is_pose
+        self.overlay_box = self._show_item(
+            "marker (o)", "Outline the animal this clip follows.",
+            self.show_overlay, self._on_overlay_toggled)
+        self.context_box = self._show_item(
+            "neighbours (c)", "Also outline other tracks in the crop.",
+            self.show_context, self._on_context_toggled)
+        self.skeleton_box = self._show_item(
+            "keypoints", "Draw the pose keypoints on the marker.",
+            self.show_skeleton, self._on_skeleton_toggled, visible=pose)
+        self.contrast_box = self._show_item(
+            "contrast bar", "Show the contrast bar under the clip; hidden, its settings "
+            "still apply.", self.show_contrast, self._on_contrast_toggled)
+        self.kymo_box = self._show_item(
+            "kymograph", "Show the flagellum's curvature against time under the clip.",
+            self.show_kymograph, self._on_kymograph_toggled, visible=pose)
+        self.show_menu.addSeparator()
+        self.metrics_box = self._show_item(
+            "metrics window (m)", "The computed metrics of this clip.",
+            False, self._on_metrics_toggled)
 
-        self.context_box = QCheckBox("neighbours")
-        self.context_box.setToolTip("Also outline other tracks in the crop.")
-        self.context_box.setChecked(self.show_context)
-        self.context_box.setFocusPolicy(Qt.NoFocus)
-        self.context_box.stateChanged.connect(self._on_context_toggled)
-
-        self.skeleton_box = QCheckBox("keypoints")
-        self.skeleton_box.setToolTip("Draw the pose keypoints on the marker.")
-        self.skeleton_box.setChecked(self.show_skeleton)
-        self.skeleton_box.setFocusPolicy(Qt.NoFocus)
-        self.skeleton_box.setVisible(self.cfg.is_pose)
-        self.skeleton_box.stateChanged.connect(self._on_skeleton_toggled)
-
-        self.contrast_box = QCheckBox("contrast")
-        self.contrast_box.setToolTip(
-            "Show the contrast bar under the clip; hidden, its settings still apply.")
-        self.contrast_box.setChecked(self.show_contrast)
-        self.contrast_box.setFocusPolicy(Qt.NoFocus)
-        self.contrast_box.stateChanged.connect(self._on_contrast_toggled)
+        self.show_button = QToolButton()
+        self.show_button.setObjectName("showButton")
+        self.show_button.setText("show")
+        self.show_button.setMenu(self.show_menu)
+        self.show_button.setPopupMode(QToolButton.InstantPopup)
+        self.show_button.setFocusPolicy(Qt.NoFocus)
 
         self.follow_combo = follow_combo(self.follow)
         self.follow_combo.currentIndexChanged.connect(self._on_follow_changed)
@@ -201,10 +213,7 @@ class AnnotationWidget(QWidget):
         top.addWidget(QLabel("movie"))
         top.addWidget(self.movie_combo, 1)
         top.addSpacing(12)
-        top.addWidget(self.overlay_box)
-        top.addWidget(self.context_box)
-        top.addWidget(self.skeleton_box)
-        top.addWidget(self.contrast_box)
+        top.addWidget(self.show_button)
         top.addSpacing(12)
         top.addWidget(QLabel("view (s)"))
         top.addWidget(self.follow_combo)
@@ -270,13 +279,21 @@ class AnnotationWidget(QWidget):
         self.kymo_view = KymographView()
         self.kymo_view.frame_picked.connect(self._scrub_to)
         self.kymo_view.set_sign_mode(self.cfg.ui.kymo_sign)
-        self.kymo_view.setVisible(self._kymograph_wanted())
+        self.series_view = SeriesView()
+        self.series_view.frame_picked.connect(self._scrub_to)
+        self.series_view.closed.connect(lambda: self.pick_series(""))
         if hasattr(self.viewer, "frame_changed"):
             self.viewer.frame_changed.connect(self.kymo_view.set_frame)
+            self.viewer.frame_changed.connect(self.series_view.set_frame)
+        # The kymograph and the plot picked in the metrics window share the space under the clip.
+        self.under_clip = QStackedWidget()
+        self.under_clip.addWidget(self.kymo_view)
+        self.under_clip.addWidget(self.series_view)
+        self.under_clip.setVisible(self._kymograph_wanted())
 
         left = QSplitter(Qt.Vertical)
         left.addWidget(clip_pane)
-        left.addWidget(self.kymo_view)
+        left.addWidget(self.under_clip)
         left.setStretchFactor(0, 3)
         left.setStretchFactor(1, 1)
         left.setSizes([560, 210])
@@ -317,6 +334,21 @@ class AnnotationWidget(QWidget):
 
         self._sync_zoom_label()
 
+    def _show_item(self, text: str, tip: str, checked: bool, slot,
+                   visible: bool = True) -> QCheckBox:
+        """A tick box in the show menu."""
+        box = QCheckBox(text)
+        box.setToolTip(tip)
+        box.setChecked(checked)
+        box.setFocusPolicy(Qt.NoFocus)
+        box.setStyleSheet("QCheckBox{padding:5px 12px;}")
+        box.stateChanged.connect(slot)
+        action = QWidgetAction(self.show_menu)
+        action.setDefaultWidget(box)
+        action.setVisible(visible)
+        self.show_menu.addAction(action)
+        return box
+
     def _bind_shortcuts(self) -> None:
         def bind(sequence: str, handler):
             shortcut = QShortcut(QKeySequence(sequence), self)
@@ -352,6 +384,12 @@ class AnnotationWidget(QWidget):
             bind(seq, self._undo)
         for seq in keys["notes"]:
             bind(seq, self._focus_notes)
+        for seq in keys["frame_prev"]:
+            bind(seq, lambda: self.viewer.step(-1))
+        for seq in keys["frame_next"]:
+            bind(seq, lambda: self.viewer.step(+1))
+        for seq in keys["metrics"]:
+            bind(seq, lambda: self.metrics_box.setChecked(not self.metrics_box.isChecked()))
 
         for group in self.cfg.categories:
             for option in group.options:
@@ -432,6 +470,7 @@ class AnnotationWidget(QWidget):
         self.counter.setText(self._empty_reason())
         self.progress.setValue(0)
         self.kymo_view.clear()
+        self.series_view.clear()
 
     @property
     def reviewing(self) -> bool:
@@ -582,6 +621,8 @@ class AnnotationWidget(QWidget):
 
         self.metadata.update_from(meta, self.store.origins(index))
         self._update_kymograph(self._boxes, meta)
+        self._sync_metrics()
+        self._update_series()
 
         clip_id = str(meta["clip_id"])
         self._resuggest(clip_id)
@@ -860,7 +901,7 @@ class AnnotationWidget(QWidget):
 
     def _kymograph_wanted(self) -> bool:
         """Whether to show the kymograph (pose projects with 2+ keypoints)."""
-        return bool(SHOW_KYMOGRAPH and self.cfg.is_pose
+        return bool(self.show_kymograph and self.cfg.is_pose
                     and self.cfg.n_keypoints >= 2)
 
     def _why_no_suggestion(self, clip_id: str) -> str:
@@ -879,8 +920,11 @@ class AnnotationWidget(QWidget):
         """Adopt a reloaded config without rebuilding the panel."""
         if cfg != self.cfg:
             self._suggester_generation += 1
+            self._series_sources.clear()
         self.cfg = cfg
         self.kymo_view.set_sign_mode(cfg.ui.kymo_sign)
+        if self.metrics_window is not None:
+            self.metrics_window.set_config(cfg)
 
     def _warm_spline_import(self) -> None:
         """Import scipy off the UI thread ahead of the first kymograph."""
@@ -898,8 +942,8 @@ class AnnotationWidget(QWidget):
                          daemon=True).start()
 
     def _update_kymograph(self, boxes, meta=None) -> None:
-        """Recompute the kymograph for the clip on screen."""
-        if not self._kymograph_wanted():
+        """Recompute the kymograph for the clip on screen, unless a plot covers it."""
+        if not self._kymograph_wanted() or self.series_column:
             return
         from ..measure.kymograph import chain_from_edges, kymograph_from_boxes
 
@@ -1086,6 +1130,32 @@ class AnnotationWidget(QWidget):
         save_view(show_contrast=self.show_contrast)
         self.contrast.setVisible(self.show_contrast)
 
+    def _on_kymograph_toggled(self, state) -> None:
+        self.show_kymograph = bool(self.kymo_box.isChecked())
+        save_view(show_kymograph=self.show_kymograph)
+        self._place_series()
+        self._refresh_kymograph()
+
+    def _refresh_kymograph(self) -> None:
+        """Build the kymograph for the clip on screen if it is wanted."""
+        if self._kymograph_wanted() and self._clip is not None and self.order:
+            self._update_kymograph(self._boxes, self.store.meta(self.order[self.position]))
+            self.kymo_view.set_frame(self.viewer.frame)
+
+    def _on_metrics_toggled(self, state) -> None:
+        if not self.metrics_box.isChecked():
+            if self.metrics_window is not None:
+                self.metrics_window.hide()
+            return
+        if self.metrics_window is None:
+            from .metrics import MetricsWindow
+
+            self.metrics_window = MetricsWindow(self.cfg, self)
+            self.metrics_window.closed.connect(lambda: self.metrics_box.setChecked(False))
+            self.metrics_window.series_picked.connect(self.pick_series)
+        self._sync_metrics()
+        self.metrics_window.open()
+
     def _on_follow_changed(self, index: int) -> None:
         self.follow = self.follow_combo.currentData() or "centred"
         save_view(follow=self.follow)
@@ -1119,6 +1189,90 @@ class AnnotationWidget(QWidget):
         if current != self._saved_contrast:
             save_view(contrast=current[0], gamma=current[1])
             self._saved_contrast = current
+
+    # ------------------------------ the metrics window and the plot under the clip -- #
+    def _sync_metrics(self) -> None:
+        if self.metrics_window is None or not self.metrics_box.isChecked() or not self.order:
+            return
+        self.metrics_window.set_clip(self._clip_ids[self.order[self.position]])
+
+    def pick_series(self, column: str) -> None:
+        """Plot ``column`` per frame in place of the kymograph; "" goes back."""
+        self.series_column = column
+        if self.metrics_window is not None:
+            self.metrics_window.set_picked(column)
+        self._place_series()
+        if column:
+            self._update_series()
+        else:
+            self._refresh_kymograph()               # not built while the plot covered it
+
+    def _place_series(self) -> None:
+        """Show the picked plot, or the kymograph when it is wanted."""
+        shown = bool(self.series_column)
+        self.under_clip.setCurrentWidget(self.series_view if shown else self.kymo_view)
+        self.under_clip.setVisible(shown or self._kymograph_wanted())
+        sizes = self.kymo_splitter.sizes()
+        if self.under_clip.isVisibleTo(self) and sizes[1] == 0:
+            self.kymo_splitter.setSizes([max(100, sum(sizes) - 210), 210])
+        self.series_view.set_back_text(
+            "back to kymograph" if self._kymograph_wanted() else "close")
+
+    def _series_source(self, movie_id: str):
+        """The movie's per-frame series, from its tracks.parquet; the last movie's is kept."""
+        source = self._series_sources.get(movie_id)
+        if source is None:
+            import pandas as pd
+
+            from ..annotate.clips import TRACKS_FILE
+            from ..measure.clipseries import ClipSeries
+
+            path = self.cfg.movie_dir(movie_id) / TRACKS_FILE
+            if not path.exists():
+                raise ValueError(f"no {TRACKS_FILE} for this movie")
+            movie = self.store.header(movie_id).get("movie", {})
+            source = ClipSeries(self.cfg, pd.read_parquet(path), float(movie["fps"]),
+                                movie.get("pixel_size_um") or self.cfg.tiff.pixel_size_um)
+            self._series_sources = {movie_id: source}
+        return source
+
+    def _update_series(self) -> None:
+        """Compute the picked column's plot for the clip on screen."""
+        column = self.series_column
+        if not column or not self.order:
+            return
+        from ..measure.clipseries import SPECTROGRAM_COLUMNS, same_scale
+
+        meta = self.store.meta(self.order[self.position])
+        track, f_start, f_end = int(meta["track_id"]), int(meta["f_start"]), int(meta["f_end"])
+        value = math.nan
+        if self.metrics_window is not None and same_scale(column):
+            value = self.metrics_window.value(column)
+        try:
+            source = self._series_source(str(meta["movie_id"]))
+            power = None
+            if column in SPECTROGRAM_COLUMNS:
+                power = source.power(track, f_start, f_end)
+                curve = source.curve("inst_freq_hz", track, f_start, f_end)
+            else:
+                curve = source.curve(column, track, f_start, f_end)
+        except Exception as exc:                     # noqa: BLE001
+            self._status(f"no curve for {column}: {exc}", 10000)
+            self.series_view.set_plot(column, message=str(exc))
+            return
+        self.series_view.set_plot(column, curve=curve, power=power, clip_value=value)
+        self.series_view.set_frame(self.viewer.frame)
+
+    def hideEvent(self, event):  # noqa: N802 (Qt naming)
+        if self.metrics_window is not None and not event.spontaneous():
+            self.metrics_window.hide()
+        super().hideEvent(event)
+
+    def showEvent(self, event):  # noqa: N802 (Qt naming)
+        super().showEvent(event)
+        if self.metrics_window is not None and self.metrics_box.isChecked() \
+                and not self.metrics_window.isVisible():
+            self.metrics_window.open()
 
     # ---------------------------------------------------------------- notes -- #
     def eventFilter(self, obj, event):  # noqa: N802 (Qt naming)
@@ -1187,6 +1341,8 @@ class AnnotationWidget(QWidget):
                 print("[trackanno] prefetch thread did not stop in time")
         self._contrast_timer.stop()
         self._save_contrast()
+        if self.metrics_window is not None:
+            self.metrics_window.hide()
         # Drop views on the cache's memory map so Windows can rewrite it.
         self._clip = None
         self._boxes = None

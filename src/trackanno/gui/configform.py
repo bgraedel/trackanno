@@ -718,10 +718,13 @@ class CategoryEditor(QWidget):
                       "<b>multi</b> = checkboxes, never advances.")
         hint.setWordWrap(True)
         hint.setProperty("role", "muted")
-        hint.setToolTip(
-            "Keys must be unique and not navigation keys (arrows, Tab, Space, "
-            "o, s, c, u, n, m, 0, + and -)."
-        )
+        from ..config import DEFAULT_KEYS, YIELDING_KEYS
+
+        nav = ", ".join(dict.fromkeys(k for action, binds in DEFAULT_KEYS.items()
+                                      if action not in YIELDING_KEYS for k in binds))
+        free = ", ".join(k for action in YIELDING_KEYS for k in DEFAULT_KEYS[action])
+        hint.setToolTip(f"Keys must be unique and not navigation keys ({nav}). The keys "
+                        f"{free} can be taken; their action then has no shortcut.")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
@@ -757,12 +760,12 @@ class CategoryEditor(QWidget):
         return [g.value() for g in self._groups]
 
     def problems(self) -> list[str]:
-        """What the config loader would refuse."""
-        from ..config import RESERVED_GROUP_NAMES
+        """Names and keys to fix before saving; a key may not be a navigation key."""
+        from ..config import DEFAULT_KEYS, RESERVED_GROUP_NAMES, YIELDING_KEYS
 
         issues, seen_keys, seen_names = [], {}, set()
-        nav = {"right", "return", "left", "tab", "space", "o", "s", "c", "u",
-               "n", "m", "backspace", "0", "+", "=", "-"}
+        nav = {k.lower() for action, binds in DEFAULT_KEYS.items()
+               if action not in YIELDING_KEYS for k in binds}
         for group in self.values():
             name = (group.get("name") or "").strip()
             if not name:

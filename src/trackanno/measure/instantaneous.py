@@ -13,6 +13,7 @@ frequency is the phase advance per frame there.
 from __future__ import annotations
 
 import warnings
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -23,7 +24,8 @@ from .clipfeatures import BEAT_F_MIN_HZ, _on_grid
 
 __all__ = [
     "beat_series", "beat_from_curves", "track_beat_series", "window_values", "angle_field",
-    "SERIES_COLUMNS", "CLIP_COLUMNS", "CONFIDENT_EXCESS",
+    "track_beat_power", "BeatPower", "SERIES_COLUMNS", "CLIP_COLUMNS",
+    "CONFIDENT_EXCESS",
 ]
 
 N_POINTS = 100                   # points along 0.9 L
@@ -117,23 +119,24 @@ def _legendre_rows(values: np.ndarray) -> np.ndarray:
     return (values * w) @ ell.T * np.array([1.0, 3.0, 5.0])
 
 
-def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
-    """:data:`SERIES_COLUMNS` per frame from smoothed body-frame curves (see :func:`beat_series`)."""
-    psi, ds = angle_field(curves)
-    n_frames = psi.shape[0]
-    out = {c: np.full(n_frames, np.nan) for c in SERIES_COLUMNS}
-    valid = np.isfinite(psi).all(axis=1)
-    if valid.any():
-        mean = np.nanmean(psi[valid], axis=1)
-        sign = -1.0 if np.median(mean) < 0 else 1.0       # a mirror image flips every angle
-        out["inst_angle_mean"][valid] = sign * mean
-        out["inst_curvature_mean"][valid] = np.abs(np.diff(psi[valid], axis=1)).mean(axis=1) / ds[valid]
+def _frequencies(fps: float) -> np.ndarray:
+    """The ``N_FREQS`` wavelet frequencies (Hz) at ``fps``."""
+    return np.geomspace(F_LOW, F_HIGH_SHARE * float(fps), N_FREQS)
+
+
+def _reach(freqs: np.ndarray, fps: float) -> np.ndarray:
+    """Frames the wavelet at ``freqs`` reaches to either side: the width of its cone of influence."""
+    return np.sqrt(2.0) * OMEGA0 / (2.0 * np.pi * freqs) * fps
+
+
+def _transforms(psi: np.ndarray, valid: np.ndarray, fps: float):
+    """Per run of at least 8 valid frames: its bounds, its bridged frames, the power summed
+    along s (frames, freqs), the ridge, and the coefficients at a frequency index."""
     fps = float(fps)
-    freqs = np.geomspace(F_LOW, F_HIGH_SHARE * fps, N_FREQS)
+    freqs = _frequencies(fps)
     cost = JUMP_COST * np.abs(np.log2(freqs[:, None] / freqs[None, :]))
     sos = butter(2, BEAT_F_MIN_HZ, btype="highpass", fs=fps, output="sos")
     w = ws._trapz_weights(np.linspace(0.0, 1.0, N_POINTS))
-    sx = np.linspace(0.0, 1.0, N_POINTS)
     for a, b in _segments(valid):
         n = b - a
         if n < 8:
@@ -150,14 +153,38 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
         nfft = int(2 ** np.ceil(np.log2(x.shape[0])))
         spec = np.fft.fft(x, n=nfft, axis=0)
         h = _filters(nfft, fps, freqs)
+
+        def at(j, spec=spec, h=h, pad=pad, n=n):
+            return np.fft.ifft(spec * h[j][:, None], axis=0)[pad:pad + n]
+
         power = np.empty((n, freqs.size))
         for j in range(freqs.size):
-            power[:, j] = (np.abs(np.fft.ifft(spec * h[j][:, None], axis=0)[pad:pad + n]) ** 2) @ w
+            power[:, j] = (np.abs(at(j)) ** 2) @ w
         path = _ridge(np.log(np.maximum(power, 1e-300)), cost)
+        yield a, b, gap, power, path, at
+
+
+def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
+    """:data:`SERIES_COLUMNS` per frame from smoothed body-frame curves (see :func:`beat_series`)."""
+    psi, ds = angle_field(curves)
+    n_frames = psi.shape[0]
+    out = {c: np.full(n_frames, np.nan) for c in SERIES_COLUMNS}
+    valid = np.isfinite(psi).all(axis=1)
+    if valid.any():
+        mean = np.nanmean(psi[valid], axis=1)
+        sign = -1.0 if np.median(mean) < 0 else 1.0       # a mirror image flips every angle
+        out["inst_angle_mean"][valid] = sign * mean
+        out["inst_curvature_mean"][valid] = np.abs(np.diff(psi[valid], axis=1)).mean(axis=1) / ds[valid]
+    fps = float(fps)
+    freqs = _frequencies(fps)
+    w = ws._trapz_weights(np.linspace(0.0, 1.0, N_POINTS))
+    sx = np.linspace(0.0, 1.0, N_POINTS)
+    for a, b, gap, power, path, at in _transforms(psi, valid, fps):
+        n = b - a
         here = np.zeros((n, N_POINTS), dtype=complex)
         ahead = np.zeros((n, N_POINTS), dtype=complex)
         for j in np.unique(path):
-            wj = np.fft.ifft(spec * h[j][:, None], axis=0)[pad:pad + n]
+            wj = at(j)
             sel = path == j
             here[sel] = wj[sel]
             ahead[sel] = np.r_[wj[1:], wj[-1:]][sel]
@@ -168,7 +195,7 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
         slope = np.polyfit(sx, phase.T, 1)[0] / (ds[a:b] * (N_POINTS - 1))
         a_c, p_c = _legendre_rows(amp), _legendre_rows(phase)
         # Frames the wavelet reaches past the segment's ends (its cone of influence) are not trusted.
-        reach = np.sqrt(2.0) * OMEGA0 / (2.0 * np.pi * freqs[path]) * fps
+        reach = _reach(freqs[path], fps)
         t = np.arange(n)
         inside = (t >= reach) & (t <= n - 1 - reach)
         median = np.median(power, axis=1)
@@ -190,37 +217,113 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
     return frame.replace([np.inf, -np.inf], np.nan)
 
 
+@dataclass(frozen=True)
+class BeatPower:
+    """The wavelet power behind :func:`beat_from_curves`, per frame and frequency.
+
+    ``power`` (frames, freqs) is summed along s and NaN on frames without a transform; ``ridge_hz``
+    is the ridge's frequency per frame; ``cone`` is True inside the cone of influence.
+    """
+
+    frames: np.ndarray
+    freqs: np.ndarray
+    power: np.ndarray
+    ridge_hz: np.ndarray
+    cone: np.ndarray
+
+    def window(self, f_start: int, f_end: int) -> BeatPower:
+        """Frames [f_start, f_end), NaN and outside the cone where the track has none."""
+        frames = np.arange(int(f_start), int(f_end))
+        rows = frames - (self.frames[0] if self.frames.size else 0)
+        found = (rows >= 0) & (rows < self.frames.size)
+        power = np.full((frames.size, self.freqs.size), np.nan)
+        ridge = np.full(frames.size, np.nan)
+        cone = np.zeros((frames.size, self.freqs.size), dtype=bool)
+        power[found], ridge[found], cone[found] = (
+            self.power[rows[found]], self.ridge_hz[rows[found]], self.cone[rows[found]])
+        return BeatPower(frames, self.freqs, power, ridge, cone)
+
+
+def beat_power(curves: dict[str, np.ndarray], fps: float) -> BeatPower:
+    """The power, ridge and cone of influence of :func:`beat_from_curves`; bridged frames are NaN."""
+    psi, _ = angle_field(curves)
+    n_frames = psi.shape[0]
+    freqs = _frequencies(fps)
+    reach = _reach(freqs, float(fps))
+    power = np.full((n_frames, freqs.size), np.nan)
+    ridge = np.full(n_frames, np.nan)
+    cone = np.zeros((n_frames, freqs.size), dtype=bool)
+    valid = np.isfinite(psi).all(axis=1)
+    for a, b, gap, p, path, _at in _transforms(psi, valid, fps):
+        t = np.arange(b - a)[:, None]
+        keep = np.flatnonzero(~gap) + a
+        power[keep] = p[~gap]
+        ridge[keep] = freqs[path][~gap]
+        cone[keep] = ((t >= reach) & (t <= b - a - 1 - reach))[~gap]
+    return BeatPower(np.arange(n_frames), freqs, power, ridge, cone)
+
+
+def _curves(px: np.ndarray, py: np.ndarray, um_per_px: float | None):
+    """Smoothed curves through the nodes, or None when there are too few frames or nodes."""
+    px = np.asarray(px, dtype=float)
+    py = np.asarray(py, dtype=float)
+    if px.ndim != 2 or px.shape != py.shape or px.shape[1] < 4 or px.shape[0] == 0:
+        return None
+    if um_per_px:
+        return ws.frame_curves(px, py, cutoff_px=SMOOTHING_UM / um_per_px)
+    return ws.frame_curves(px, py, cutoff_segments=SMOOTHING_SEGMENTS)
+
+
 def beat_series(px: np.ndarray, py: np.ndarray, fps: float,
                 um_per_px: float | None = None) -> pd.DataFrame:
     """:data:`SERIES_COLUMNS` per frame; ``px``/``py`` as for :func:`wavespectra.spectral_series`.
 
     With ``um_per_px`` the nodes are a dense centerline, smoothed over ``SMOOTHING_UM``."""
-    px = np.asarray(px, dtype=float)
-    py = np.asarray(py, dtype=float)
-    if px.ndim != 2 or px.shape != py.shape or px.shape[1] < 4 or px.shape[0] == 0:
+    curves = _curves(px, py, um_per_px)
+    if curves is None:
         return pd.DataFrame(columns=list(SERIES_COLUMNS), dtype=float)
-    if um_per_px:
-        curves = ws.frame_curves(px, py, cutoff_px=SMOOTHING_UM / um_per_px)
-    else:
-        curves = ws.frame_curves(px, py, cutoff_segments=SMOOTHING_SEGMENTS)
     return beat_from_curves(curves, fps)
+
+
+def _track_nodes(sub: pd.DataFrame, n_keypoints: int, n_frames: int | None,
+                 f_start: int | None):
+    """A track's keypoints on its frame grid, and the grid's first frame; None without rows."""
+    sub = sub.sort_values("frame")
+    frames = sub["frame"].to_numpy(dtype=int)
+    if frames.size == 0:
+        return None
+    f_start = int(frames.min()) if f_start is None else int(f_start)
+    n_frames = int(frames.max()) - f_start + 1 if n_frames is None else int(n_frames)
+    px = _on_grid(sub, [f"kp_x_{k}" for k in range(n_keypoints)], n_frames, f_start)
+    py = _on_grid(sub, [f"kp_y_{k}" for k in range(n_keypoints)], n_frames, f_start)
+    return px, py, f_start
 
 
 def track_beat_series(sub: pd.DataFrame, n_keypoints: int, fps: float,
                       n_frames: int | None = None, f_start: int | None = None,
                       um_per_px: float | None = None) -> pd.DataFrame:
     """:func:`beat_series` from one track's rows, laid on the full frame grid first."""
-    sub = sub.sort_values("frame")
-    frames = sub["frame"].to_numpy(dtype=int)
-    if frames.size == 0:
+    nodes = _track_nodes(sub, n_keypoints, n_frames, f_start)
+    if nodes is None:
         return pd.DataFrame(columns=list(SERIES_COLUMNS), dtype=float)
-    f_start = int(frames.min()) if f_start is None else int(f_start)
-    n_frames = int(frames.max()) - f_start + 1 if n_frames is None else int(n_frames)
-    px = _on_grid(sub, [f"kp_x_{k}" for k in range(n_keypoints)], n_frames, f_start)
-    py = _on_grid(sub, [f"kp_y_{k}" for k in range(n_keypoints)], n_frames, f_start)
+    px, py, f_start = nodes
     series = beat_series(px, py, fps, um_per_px)
     series.index = pd.Index(series.index.to_numpy(dtype=int) + f_start, name="frame")
     return series
+
+
+def track_beat_power(sub: pd.DataFrame, n_keypoints: int, fps: float,
+                     n_frames: int | None = None, f_start: int | None = None,
+                     um_per_px: float | None = None) -> BeatPower:
+    """:func:`beat_power` of one track, on the frames :func:`track_beat_series` uses."""
+    nodes = _track_nodes(sub, n_keypoints, n_frames, f_start)
+    curves = None if nodes is None else _curves(nodes[0], nodes[1], um_per_px)
+    if curves is None:
+        freqs = _frequencies(fps)
+        return BeatPower(np.zeros(0, dtype=int), freqs, np.zeros((0, freqs.size)),
+                         np.zeros(0), np.zeros((0, freqs.size), dtype=bool))
+    power = beat_power(curves, fps)
+    return BeatPower(power.frames + nodes[2], power.freqs, power.power, power.ridge_hz, power.cone)
 
 
 def window_values(series: pd.DataFrame | None, f_start: int, f_end: int) -> dict[str, float]:

@@ -424,6 +424,18 @@ def test_the_category_editor_flags_a_reserved_name(app) -> None:
     assert any("already uses" in p for p in editor.problems()), editor.problems()
 
 
+@pytest.mark.parametrize("key,refused", [(".", False), ("m", False),
+                                         ("o", True), ("Right", True)])
+def test_a_category_may_take_only_the_keys_that_yield(app, key, refused) -> None:
+    from trackanno.gui.configform import CategoryEditor
+
+    editor = CategoryEditor()
+    editor.load([{"name": "behaviour", "type": "single", "required": True,
+                  "options": [{"name": "a", "key": key, "color": "#4C9F70"}]}])
+    clash = [p for p in editor.problems() if "navigation" in p]
+    assert bool(clash) is refused, "the loader lets a category take these keys"
+
+
 @pytest.fixture
 def picker(app, tmp_path: Path):
     """The feature-group picker on the Advanced tab of a fresh project."""

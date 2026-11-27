@@ -14,7 +14,7 @@ from typing import Any, Callable, ClassVar
 import yaml
 
 __all__ = ["Config", "ConfigError", "load_config", "CategoryGroup", "CategoryOption",
-           "ModelSource", "RESERVED_GROUP_NAMES", "FIXED_SETTINGS", "VIEW_SETTINGS",
+           "ModelSource", "RESERVED_GROUP_NAMES", "FIXED_SETTINGS", "VIEW_SETTINGS", "YIELDING_KEYS",
            "SECTIONS", "section_defaults", "effective_values", "schema_keys", "help_for",
            "meta_for"]
 
@@ -69,7 +69,6 @@ FIXED_SETTINGS: dict[str, Any] = {
     "ui.prefetch": 8,
     "ui.resume": "first_unannotated",
     "ui.shuffle_seed": 0,
-    "ui.show_kymograph": True,
     "ui.kymo_smooth_px": 0.6,
     "render.thickness": 2,
     "render.font_scale": 0.4,
@@ -95,6 +94,7 @@ VIEW_SETTINGS: dict[str, Any] = {
     "ui.show_contrast": True,
     "ui.contrast": "clip",
     "ui.gamma": 1.0,
+    "ui.show_kymograph": True,
 }
 
 # Removed keys, with the reason.
@@ -927,8 +927,13 @@ DEFAULT_KEYS = {
     "notes": ["n"],
     "clear": ["Backspace"],
     "undo": ["Ctrl+Z"],
+    "frame_prev": [","],
+    "frame_next": ["."],
+    "metrics": ["m"],
 }
 _DEFAULT_KEYS = DEFAULT_KEYS
+# Shortcuts a category option may take; the action then loses that binding.
+YIELDING_KEYS = ("frame_prev", "frame_next", "metrics")
 
 
 @dataclass
@@ -1065,13 +1070,18 @@ def load_config(path: str | Path | None = None) -> Config:
     if stride > int(cfg.clips.frames):
         raise ConfigError(f"predict.window_stride ({stride}) cannot exceed clips.frames "
                           f"({cfg.clips.frames}); frames would go unscored")
-    nav = {k.lower() for binds in keys.values() for k in binds}
-    for g in cfg.categories:
-        for o in g.options:
-            if o.key.lower() in nav:
-                raise ConfigError(f"category shortcut {o.key!r} ({g.name}.{o.name}) "
-                                  "collides with a navigation shortcut")
+    _drop_category_keys(keys, cfg.categories)
     return cfg
+
+
+def _drop_category_keys(keys: dict[str, list[str]], categories: list[CategoryGroup]) -> None:
+    """Remove navigation bindings that a category option uses; the category keeps the key."""
+    owner = {o.key.lower(): f"{g.name}.{o.name}" for g in categories for o in g.options}
+    for action, binds in keys.items():
+        for bind in [b for b in binds if b.lower() in owner]:
+            _warn(f"keys.{action}: {bind!r} is the shortcut of {owner[bind.lower()]}; "
+                  f"{action} has no {bind!r} binding")
+            binds.remove(bind)
 
 
 # --------------------------------------------------------------------------- #

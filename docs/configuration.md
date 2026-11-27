@@ -59,8 +59,9 @@ value stops the load with a one-line message.
 `categories` lists the label groups. Each group has a `name`, a `type`
 (`single` or `multi`), `required`, and `options`, each with a `name`, a `key`
 shortcut and a `color`. `keys` rebinds the navigation shortcuts
-([list](annotation.md#shortcuts)). A category key that collides with a
-navigation key is refused.
+([list](annotation.md#shortcuts)). A `keys` binding that is also a category key is
+dropped with a warning; the category keeps the key. The category editor refuses the
+navigation keys but allows `,`, `.` and `m`.
 
 ## Fixed settings and view toggles
 
@@ -71,7 +72,7 @@ sets one loads with a warning naming the value in use.
 
 Display toggles of the annotation window (`show_overlay`, `show_skeleton`,
 `show_context_tracks`, `follow`, `view_zoom`, `show_contrast`, `contrast`,
-`gamma`) are per user, kept in `view.ini` in the state directory (`VIEW_SETTINGS` in `config.py`). In
+`gamma`, `show_kymograph`) are per user, kept in `view.ini` in the state directory (`VIEW_SETTINGS` in `config.py`). In
 `config.yaml` they are ignored with a warning.
 
 The state directory is `$TRACKANNO_STATE_DIR`, else `%APPDATA%\trackanno`, else

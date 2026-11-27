@@ -44,6 +44,11 @@ def _background() -> QColor:
     return QColor(tokens()["canvas"])
 
 
+def _event_xy(event) -> QPointF:
+    """The event's position in widget coordinates (Qt5 and Qt6)."""
+    return QPointF(event.position()) if hasattr(event, "position") else QPointF(event.pos())
+
+
 def _to_qimage(frame: np.ndarray) -> QImage:
     frame = np.ascontiguousarray(frame)
     if not frame.flags.writeable:
@@ -373,6 +378,15 @@ class SimpleViewer(ClipViewer):
         if self._array is None:
             return
         self._slider.setValue(max(0, min(int(frame), self._array.shape[0] - 1)))
+
+    def step(self, delta: int) -> None:
+        """Pause and move ``delta`` frames."""
+        self.pause()
+        self.seek(self._frame + int(delta))
+
+    @property
+    def frame(self) -> int:
+        return self._frame
 
     # -- internals ---------------------------------------------------------- #
     def _advance(self) -> None:

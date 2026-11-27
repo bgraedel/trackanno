@@ -21,14 +21,22 @@ value in a single-choice group commits the row and moves on once every
 | `n` | type a note (`Esc` or `Enter` to leave) | `notes` |
 | `Backspace` | clear this clip's annotation | `clear` |
 | `Ctrl+Z` | undo the last annotation | `undo` |
+| `,` / `.` | previous / next frame (pauses) | `frame_prev`, `frame_next` |
+| `m` | open or close the metrics window | `metrics` |
 
-The `?` button lists the bindings in effect.
+The `?` button lists the bindings in effect. A `keys:` binding that is also a category
+key is dropped with a warning; the category keeps the key.
 
 ## The view
 
-The **marker** outlines the animal being judged. **neighbours** outlines the
-other tracks in the crop. **keypoints** draws the pose skeleton (pose projects
-only).
+The **show** menu in the top bar holds the display toggles:
+
+* **marker** (`o`) outlines the animal being judged;
+* **neighbours** (`c`) outlines the other tracks in the crop;
+* **keypoints** draws the pose skeleton (pose projects only);
+* **contrast bar** shows the [contrast](#contrast) bar under the clip;
+* **kymograph** shows the [curvature kymograph](#curvature-kymograph) (pose projects only);
+* **metrics window** (`m`) opens the [metrics window](#the-metrics-window).
 
 **view (s)** switches between two display transforms of the same cached pixels:
 
@@ -42,8 +50,8 @@ Zoom magnifies the crop without resampling the cache.
 ## Contrast
 
 The bar under the clip shows the clip's histogram and the display window over
-it. The **contrast** box in the top bar hides it; its settings still apply. Drag a limit to move it, or drag between the limits to move both. The
-numbers are raw movie intensities.
+it. **contrast bar** in the show menu hides it; its settings still apply. Drag a limit to
+move it, or drag between the limits to move both. The numbers are raw movie intensities.
 
 * **auto: clip**: limits at the 0.5th and 99.5th percentile of the whole clip.
 * **auto: frame**: the same per frame; brightness can change between frames.
@@ -59,15 +67,16 @@ mapping for all frames, so the contrast set here does not flicker and clips
 almost nothing.
 
 These toggles (marker, neighbours, keypoints, view, zoom, contrast bar, contrast
-mode, gamma) are remembered per user in `view.ini` in the state directory, not in
-`config.yaml`.
+mode, gamma, kymograph) are remembered per user in `view.ini` in the state directory,
+not in `config.yaml`.
 
 ## Curvature kymograph
 
 On a pose project a panel under the clip shows the flagellum's signed curvature
 along arclength (vertical, base at top) against time (horizontal). A travelling
 wave shows as diagonal stripes, a standing wave as vertical ones, a mistracked
-frame as a gap. Clicking moves the clip to that frame.
+frame as a gap. Clicking moves the clip to that frame. **kymograph** in the show menu
+hides it.
 
 A smoothing spline is fitted through the keypoint chain from Base to Tip
 (ordered by `keypoints.edges`; the Head is left out) each frame and
@@ -77,6 +86,32 @@ a tolerance per point, which on 129 close points would erase the small bends.
 `ui.kymo_sign: canonical` flips each clip so its time-averaged shape has
 positive curvature, where that sign is clear; otherwise the clip is shown as
 measured and the panel says "sign not determined". `raw` never flips.
+
+## The metrics window
+
+`m` opens a window beside the annotation page that follows the clip on screen. It lists
+every column of the clip's row in the feature table, with a filter. The table is the current
+`work/clip_features.parquet`, written when the model is trained on the Model page and read
+again when a retrain rewrites it. Without one the window says so, and the list holds only the
+columns with a per-frame curve, without values, so the curves still open. Hovering a row says
+what the column is; the [measurements](measurements.md) page defines them.
+
+Rows marked with a small wave have a value per frame: the `inst_*` columns and the
+trajectory, body and shape columns read from one series, such as `speed` for `speed_p90`
+or the rate of the Head-Base axis for `body_rotation_speed`. Clicking one plots it under
+the clip in place of the kymograph; clicking it again, or **back to kymograph**, returns.
+The curve is computed over the whole track, as for the feature table, and shown over the
+clip's frames. Frames the clip value leaves out are grey: an `inst_*` frame outside the cone
+of influence. The dashed line is the value in the table, drawn when it is a mean, median,
+90th percentile or maximum of the curve. The `wave_*`, path and context columns have no
+curve.
+
+`inst_freq_hz` and `inst_freq_sd_hz` open a spectrogram: the wavelet power along the
+flagellum at 48 frequencies from 1.5 Hz to 0.35 times the frame rate, frequency on a log
+scale and log power as colour (inferno, black to pale yellow) over its range inside the
+cone of influence. The white line is `inst_freq_hz`. Below the thin line the power is
+grey: that area is outside the cone of influence, where the wavelet reaches past the
+ends of the track or a gap and is not trusted.
 
 ## Modes
 
