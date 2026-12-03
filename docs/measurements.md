@@ -6,13 +6,16 @@ matches ground truth. Lengths are in px, times in s, angles in rad.
 ## Beat waveform (`wave_*`)
 
 The beat is measured as `processFile.m` of the flagella-analysis-pipeline (Fochler et al. 2025)
-measures it, with the smoothing tolerance in px (the spatialScale^2 fix). Each sliding window
-(`spectral.window` frames, 0.75 s by default, one every 5 frames) is one pipeline run. A clip takes
-the median of the windows centred inside it, or the nearest window if none is.
+measures it, except for the smoothing. Each sliding window (`spectral.window` frames, 0.75 s by
+default, one every 5 frames) is one pipeline run. A clip takes the median of the windows centred
+inside it, or the nearest window if none is.
 
-Per frame, the flagellum is a cubic spline through Base, Flag1..Flag5, Tip, smoothed as `spaps`
-does with tolerance 0.2 L px^2, then moved so its base is the origin and the axis from the
-Head-Base midpoint to the base is +x. Per window, L is the largest moving mean of the per-frame
+Per frame, the flagellum is a cubic spline through Base, Flag1..Flag5, Tip, smoothed with the
+fixed cutoff of the per-frame beat (below), then moved so its base is the origin and the axis from
+the Head-Base midpoint to the Base keypoint is +x. The pipeline smooths with `spaps` instead
+(tolerance 0.2 L px^2), which straightens weak beats and flattens the phase along the flagellum
+(see Limits); `wavespectra.spectral_series(..., matlab=True)` keeps that smoothing for the
+comparison against MATLAB. Per window, L is the largest moving mean of the per-frame
 length; frames shorter than 0.9 L are bad, gaps of up to two bad frames are bridged and the
 longest run of good frames is kept. The flagellum is resampled to 200 points over 0.9 L, its
 tangent angle psi(s, t) smoothed along s and Fourier transformed in time with no window
@@ -58,11 +61,10 @@ Details that matter for correctness:
   typical length. Here that trace is Head-Base plus the flagellum. A centerline project
   (`centerline.enabled`) has no traced body and drops that test, judging frames on the
   flagellum alone, as the centerline pipeline's `processFileCenterline.m` does.
-* The smoothing is `spaps`' problem solved exactly: the cubic smoothing spline with trapezoid
-  weights, its smoothing parameter set by the residual budget. MATLAB's `spaps` stops once the
-  residual is within 1% of the budget, which leaves differences below 1% on identical input. The
-  tolerance is in px, so the same flagellum is smoothed relatively more at low magnification
-  (see Limits).
+* With `matlab=True` the smoothing is `spaps`' problem solved exactly: the cubic smoothing
+  spline with trapezoid weights, its smoothing parameter set by the residual budget. MATLAB's
+  `spaps` stops once the residual is within 1% of the budget, which leaves differences below 1%
+  on identical input.
 * At the default 0.75 s window the +-1 Hz band is the peak bin alone, so a beat between two bins
   reads up to 36% low in `wave_amp_*`.
 * A still flagellum has no peak. trackanno reads the first bin (1.3 Hz at 0.75 s); MATLAB reads
@@ -70,8 +72,8 @@ Details that matter for correctness:
 * The pipeline takes the body centre from the body's skeleton; trackanno has Head and Base, so
   the centre is their midpoint. For a bent body the two axes differ by a constant angle, which
   shifts `wave_static_mean` and nothing else (0.07 rad median on the simulator's cells).
-* The smoothing works on x and y separately, so the measured shape depends slightly on the cell's
-  orientation in the image, and a mirror image is not measured exactly alike (see Limits).
+* The fixed cutoff acts alike on x and y, so the measured shape does not depend on the cell's
+  orientation in the image. The pipeline's `spaps` works on x and y separately (see Limits).
 
 ## Beat per frame (`inst_*`)
 
@@ -80,8 +82,8 @@ across a 0.75 s window. Each frame's flagellum is the spline through the keypoin
 a fixed cutoff: a bend one keypoint segment long keeps half its amplitude. On a centerline
 (`centerline.enabled`) the cutoff is 2 um instead, the same for every cell and magnification,
 which needs the pixel size (`tiff.pixel_size_um` for TIFF; an ND2 records it, and
-`nd2.pixel_size_um` overrides it). The same smoothing acts
-on x and y, so unlike the pipeline's it does not depend on the cell's orientation, does not
+`nd2.pixel_size_um` overrides it). The `wave_*` columns use the same smoothing. It acts alike on
+x and y, so unlike the pipeline's `spaps` it does not depend on the cell's orientation, does not
 straighten a weak beat, and does not depend on magnification. Its tangent angle is taken at 100
 points along 0.9 of that frame's length. A 1 Hz high-pass removes the static shape, then each
 point's angle goes through a Morlet wavelet transform (omega0 = 6) on 48 log-spaced frequencies
@@ -104,7 +106,9 @@ wavelet's cone of influence (all frames for the angle, curvature and excess), wi
 `inst_freq_sd_hz`, `inst_angle_sd` and `inst_confident_frac`, the share of those frames with
 `inst_excess` >= 30. The cut only counts frames, since slow beats read a lower excess (see Limits).
 A clip with no frame inside the cone, near the end of a track or a gap, is summarised over all its
-frames, which is a weaker reading.
+frames, which is a weaker reading. `inst_uncertain` is 1 when the clip's `inst_excess` is below 5:
+the frequency and direction of such a clip are often wrong (see Validation). Its values are kept,
+so filter on the flag where it matters.
 
 * The wavelet's time window shrinks with frequency: its width is 6 / (2 pi f), 0.16 s at 6 Hz and
   0.05 s at 20 Hz.
@@ -138,7 +142,7 @@ and stays in the rate.
 | `body_speed_*`, `body_immotile_frac`, `body_path_length`, `body_net_displacement`, `body_straightness`, `body_radius_gyration`, `body_turn_*` | the same for the Head-Base midpoint, which does not sway with the beat |
 | `body_rotation_speed` | rotation of the Head-Base axis per second: the slope of a cubic fitted over 0.1 s either side of each frame |
 | `body_len_*` | Head to Base distance |
-| `flagellum_len_*`, `_cv` | sum of circular arcs through Base, Flag1..Flag5, Tip |
+| `flagellum_len_*`, `_cv` | sum of circular arcs through Base, Flag1..Flag5, Tip; on a centerline, through points 2 um apart along the smoothed curve, since chords between jittered pixels add up too long |
 | `tip_angle_std` | spread of the Base-to-Tip direction against the body axis |
 | `shape_*`, `area_*`, `aspect_*` | keypoint cloud extent and principal axes; box area and aspect |
 
@@ -150,7 +154,7 @@ are keypoints. The box columns are what a project without keypoints has.
 ### Against the MATLAB pipeline
 
 `validation/matlab/` runs the pipeline itself on simulated cells and compares every output it
-writes with trackanno's:
+writes with trackanno's, smoothed as the pipeline smooths (`matlab=True`):
 
     uv run python validation/matlab/cells.py --simulator PATH/synthetic_leishmania.py --out OUT
     uv run python validation/matlab/run_matlab.py --cells OUT --pipeline PATH/flagella-analysis-pipeline
@@ -208,7 +212,8 @@ clip column with what the cell did. `validation/accuracy_sweep.sh` runs it as SL
 its `report` command puts the runs on one page: [accuracy.md](accuracy.md) has every column.
 
     uv run python validation/accuracy.py simulate --simulator PATH/synthetic_leishmania.py --out OUT/part_0000 --cells 20 --noise real --centerline
-    uv run python validation/accuracy.py merge --parts OUT --out OUT/report --real REAL_FEATURES.parquet
+    uv run python validation/real_table.py --config PROJECT/config.yaml --out REAL.parquet
+    uv run python validation/accuracy.py merge --parts OUT --out OUT/report --real REAL.parquet
 
 * **Truth.** Frequency, direction and length are the simulator's parameters. Amplitude, phase,
   wavelength and static shape come from its exact tangent angle, unsmoothed: a least-squares
@@ -412,15 +417,15 @@ On powa_large (670 labelled clips, 2-fold leave-movie-out), real beats are slow 
   fast beats: a 4 Hz beat reads about a third of a 20 Hz beat of the same size. On the simulator
   40 to 48% of base-to-tip frames reach 30, against 72 to 77% of tip-to-base frames; on powa_large
   4 to 9%, against 67%. Compare `inst_excess` only between beats of similar frequency.
-* **Smoothing at low magnification.** The smoothing allows an RMS residual of 0.45 px at any
-  scale, so a flagellum of 25 to 90 px (20x) is smoothed hard. Against the simulator's parameters,
-  wavelengths come out 31% long (median), and on the exact flagellum the pipeline's direction is
-  wrong in 7% of windows, mostly flagella under 30 px or waves longer than 2 L. The pipeline does
-  the same on such movies. It smooths a flagellum whose sideways swing is within about 1 px to a
-  straight line (6 of 86 simulated windows), and it smooths x and y separately, so turning a cell
-  by 45 degrees in the image changes its wavelength by up to 9%. The per-frame columns avoid both.
+* **The pipeline's smoothing** (`matlab=True` only). `spaps` allows an RMS residual of 0.45 px
+  at any scale, so a flagellum of 25 to 90 px (20x) is smoothed hard. Against the simulator's
+  parameters, wavelengths come out 31% long (median), and on the exact flagellum the direction is
+  wrong in 7% of windows, mostly flagella under 30 px or waves longer than 2 L. It smooths a
+  flagellum whose sideways swing is within about 1 px to a straight line (6 of 86 simulated
+  windows), and it smooths x and y separately, so turning a cell by 45 degrees in the image
+  changes its wavelength by up to 9%. The fixed cutoff avoids all three.
 * **Keypoint jitter.** Read `inst_excess` (`wave_excess` for the window) as the confidence of a
-  clip; below 5 (8) the frequency is often lost in the noise. Jitter moves the per-frame length of
+  clip; below 5 (8) the frequency is often lost in the noise, and `inst_uncertain` marks it. Jitter moves the per-frame length of
   a flagellum by more than the 10% the pipeline allows: with white jitter a quarter of windows on
   flagella under 30 px are marked bad (3% above that), with the noise measured on real cells the
   windows of slow beats keep a median of 30 of 75 frames. The spread of a length over a clip

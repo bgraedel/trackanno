@@ -138,6 +138,27 @@ def test_centerline_smoothing_does_not_depend_on_the_cell_length() -> None:
     assert _kept(8.0, 0.325) == pytest.approx(_kept(16.0, 0.325), rel=0.02)
 
 
+def test_a_jittered_centerline_reads_its_own_length() -> None:
+    """Chords between jittered pixels add up too long; the smoothed curve does not."""
+    import pandas as pd
+
+    from trackanno.measure.trackseries import build_series
+
+    um_per_px, n_frames, n = 0.325, 20, 61
+    rng = np.random.default_rng(0)
+    s = np.linspace(0.0, 15.0, n - 1) / um_per_px          # a straight 15 um flagellum
+    px = np.concatenate([np.full((n_frames, 1), -15.0), s + rng.normal(0, 0.7, (n_frames, n - 1))], 1)
+    py = np.concatenate([np.zeros((n_frames, 1)), rng.normal(0, 0.7, (n_frames, n - 1))], 1)
+    track = pd.DataFrame({"frame": np.arange(n_frames), "x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0,
+                          "conf": 1.0, **{f"kp_x_{k}": px[:, k] for k in range(n)},
+                          **{f"kp_y_{k}": py[:, k] for k in range(n)}})
+    cfg = SimpleNamespace(n_keypoints=n)
+    chords = build_series(track, cfg, 100.0, 0, n_frames)["flagellum_len"].mean()
+    smooth = build_series(track, cfg, 100.0, 0, n_frames, um_per_px=um_per_px)["flagellum_len"].mean()
+    assert chords > 1.3 * s[-1]
+    assert smooth == pytest.approx(s[-1], rel=0.05)
+
+
 def test_enabling_it_needs_a_pose_project(root: Path) -> None:
     from trackanno.yamledit import set_values
 

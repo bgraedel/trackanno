@@ -67,6 +67,7 @@ _SOURCES: dict[str, tuple[str, bool]] = {
     "inst_freq_sd_hz": ("inst_freq_hz", False),
     "inst_angle_sd": ("inst_angle_mean", False),
     "inst_confident_frac": ("inst_excess", False),
+    "inst_uncertain": ("inst_excess", False),
 }
 # Series plotted as absolute values: their clip columns summarise the absolute rate.
 _ABSOLUTE = ("body_rotation", "turn", "body_turn")
@@ -161,7 +162,8 @@ class ClipSeries:
         lo, hi = min(int(frames.min()), f_start), max(int(frames.max()) + 1, f_end)
         key = ("series", lo, hi)
         if key not in self._cache:
-            self._cache[key] = ts.build_series(rows, self.cfg, self.fps, lo, hi - lo)
+            self._cache[key] = ts.build_series(rows, self.cfg, self.fps, lo, hi - lo,
+                                               um_per_px=self.um_per_px)
         return self._cache[key]
 
     def curve(self, column: str, track_id: int, f_start: int, f_end: int) -> Curve | None:

@@ -117,7 +117,17 @@ def test_window_values_take_every_frame_inside_the_cone() -> None:
     assert out["inst_confident_frac"] == pytest.approx(0.5)
     assert out["inst_freq_sd_hz"] == pytest.approx(np.std([10, 12, 4, 4]))
     assert out["inst_angle_mean"] == pytest.approx(0.25)
+    assert out["inst_uncertain"] == 0.0
     assert set(out) == set(inst.CLIP_COLUMNS)
+
+
+def test_a_clip_with_a_weak_beat_is_marked_uncertain() -> None:
+    series = pd.DataFrame({c: np.nan for c in inst.SERIES_COLUMNS}, index=pd.RangeIndex(4, name="frame"))
+    series["inst_excess"] = [3.0, 4.0, 4.5, 30.0]
+    series["inst_freq_hz"] = 10.0
+    out = inst.window_values(series, 0, 4)
+    assert out["inst_excess"] < inst.UNCERTAIN_EXCESS and out["inst_uncertain"] == 1.0
+    assert out["inst_freq_hz"] == 10.0, "the value is kept, only marked"
 
 
 def test_a_clip_wholly_outside_the_cone_is_read_over_all_its_frames() -> None:
@@ -129,6 +139,7 @@ def test_a_clip_wholly_outside_the_cone_is_read_over_all_its_frames() -> None:
     assert outside["inst_freq_hz"] == 10.0 and outside["inst_direction"] == 1.0
     assert outside["inst_freq_sd_hz"] == pytest.approx(np.std([9, 10, 11, 10]))
     assert np.isnan(outside["inst_confident_frac"]) and np.isnan(outside["inst_excess"])
+    assert np.isnan(outside["inst_uncertain"])
     # One frame inside is enough to leave the others out.
     assert inst.window_values(series, 1, 5)["inst_freq_hz"] == 20.0
 

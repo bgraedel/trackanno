@@ -31,8 +31,9 @@ def dense_curves(theta: np.ndarray, s: np.ndarray, length_px: float,
 
 def wave_truth(theta: np.ndarray, s: np.ndarray, length_px: float, head_base_px: np.ndarray,
                fps: float) -> dict:
-    """The ``wave_*`` outputs of one window of the exact, noise-free angle (frames x s)."""
-    curves = dense_curves(theta, s, length_px, head_base_px)
+    """The ``wave_*`` outputs of one window of the exact, noise-free angle (frames x s), smoothed
+    as the ``wave_*`` columns smooth keypoints (six segments over the flagellum)."""
+    curves = dense_curves(theta, s, length_px, head_base_px, ws.SMOOTHING_SEGMENTS)
     return ws.analyse_window(curves, 0, theta.shape[0], fps)
 
 

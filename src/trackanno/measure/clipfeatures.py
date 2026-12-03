@@ -148,7 +148,11 @@ def window_features(
     n_context = int(cfg.suggest.context_frames)
     lo = min(int(frames.min()), min(int(w[0]) for w in windows))
     hi = max(int(frames.max()) + 1, max(int(w[1]) for w in windows))
-    series = trackseries.build_series(tdf, cfg, fps, lo, hi - lo)
+    if cfg.is_pose and cfg.centerline.enabled and not um_per_px:
+        raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
+                         "nd2.pixel_size_um")
+    um_per_px = um_per_px if cfg.centerline.enabled else None
+    series = trackseries.build_series(tdf, cfg, fps, lo, hi - lo, um_per_px=um_per_px)
 
     spectra = beats = None
     if cfg.is_pose:
@@ -157,13 +161,9 @@ def window_features(
             window=cfg.spectral.window, hop=SPECTRAL_HOP,
             flow_frames=FLOW_FRAMES,
             # A centerline has no traced body: frames are judged on the flagellum alone.
-            whole_trace=not cfg.centerline.enabled,
+            whole_trace=not cfg.centerline.enabled, um_per_px=um_per_px,
         )
-        if cfg.centerline.enabled and not um_per_px:
-            raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
-                             "nd2.pixel_size_um")
-        beats = instantaneous.track_beat_series(
-            tdf, cfg.n_keypoints, fps, um_per_px=um_per_px if cfg.centerline.enabled else None)
+        beats = instantaneous.track_beat_series(tdf, cfg.n_keypoints, fps, um_per_px=um_per_px)
 
     waves = wavespectra.WindowSource(spectra) if spectra is not None else None
 
@@ -389,7 +389,7 @@ def cached_clip_features(cfg: Config) -> pd.DataFrame | None:
 
 
 # Bump whenever a feature's meaning changes, not only when columns change.
-FEATURE_VERSION = 15
+FEATURE_VERSION = 16
 
 # Carried in the table, never fed to a model.
 META_COLUMNS = (

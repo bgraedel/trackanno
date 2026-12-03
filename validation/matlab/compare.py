@@ -93,7 +93,7 @@ def collect(cells: Path) -> pd.DataFrame:
             track = tracks[tracks.kind == INPUTS[kind]]
             px, py = track[kx].to_numpy(float), track[ky].to_numpy(float)
             got = ws.spectral_series(px[lo:lo + SNIPPET], py[lo:lo + SNIPPET], fps,
-                                     window=SNIPPET, hop=SNIPPET).iloc[0]
+                                     window=SNIPPET, hop=SNIPPET, matlab=True).iloc[0]
             want = matlab_values(folder, scale)
             for col in PAIRS:
                 rows.append({"seed": cell.seed, "start": lo, "mode": cell.mode,

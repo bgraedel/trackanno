@@ -1,9 +1,12 @@
 """Beat measurements per sliding window, computed as the flagella-analysis-pipeline computes them.
 
-Each window goes through ``processFile.m`` of Fochler et al. (2025) with the smoothing tolerance in
-pixels (the spatialScale^2 fix): the flagellum is a spline through Base, Flag1..Flag5 and Tip, smoothed,
-put in the body frame, resampled to 200 points over 0.9 L and Fourier transformed in time. Lengths are
-in px, frequencies in Hz. ``wave_direction`` +1 means the wave travels Base to Tip.
+Each window goes through ``processFile.m`` of Fochler et al. (2025): the flagellum is a spline through
+Base, Flag1..Flag5 and Tip, smoothed, put in the body frame, resampled to 200 points over 0.9 L and
+Fourier transformed in time. The smoothing is not the pipeline's: the flagellum is smoothed with a fixed
+cutoff of ``SMOOTHING_SEGMENTS`` between keypoints, or ``SMOOTHING_UM`` along a dense centerline, and
+the body axis runs to the Base keypoint. ``matlab=True`` smooths as the pipeline does (``spaps`` with a
+tolerance of 0.2 L px^2, axis to the smoothed base). Lengths are in px, frequencies in Hz.
+``wave_direction`` +1 means the wave travels Base to Tip.
 """
 
 from __future__ import annotations
@@ -18,8 +21,8 @@ from .clipfeatures import BEAT_F_MIN_HZ, BEAT_MIN_CYCLES, _interp_nan, _on_grid,
 
 __all__ = [
     "spectral_series", "window_values", "WindowSource", "track_spectral_series",
-    "flow_series", "segment_arcs", "smooth_rows", "linear_smooth", "frame_curves", "body_frame_curves",
-    "analyse_window",
+    "flow_series", "segment_arcs", "smooth_rows", "linear_smooth", "frame_curves", "smoothed_curves",
+    "body_frame_curves", "analyse_window", "SMOOTHING_SEGMENTS", "SMOOTHING_UM",
     "SERIES_COLUMNS", "DEFAULT_WINDOW", "DEFAULT_HOP", "DEFAULT_FLOW_FRAMES",
 ]
 
@@ -35,13 +38,15 @@ MIN_WINDOW_FRAMES = 8
 N_SAMPLES = 200                  # points along the analysed flagellum
 LENGTH_SHARE = 0.9               # analysed share of the length; shorter frames are bad
 BAND_HZ = 1.0                    # amplitude is summed over +-1 Hz of the peak
-XY_TOLERANCE = 0.2               # spaps tolerance per px of length, in px^2
+XY_TOLERANCE = 0.2               # spaps tolerance per px of length, in px^2 (matlab=True)
 ANGLE_TOLERANCE = 0.01           # spaps tolerance of the angle profile, per sample spacing
 MIN_GOOD_FRAMES = 30
 BRIDGE_FRAMES = 2                # bad frames bridged when good frames lie this close on both sides
 MAX_BRIDGED = 0.2                # more bridged frames than this marks a bad window
 # Points the spline through the keypoints is smoothed on (the tracer gives about one per px).
 DENSE_POINTS = 128
+SMOOTHING_SEGMENTS = 1.0         # smoothing cutoff for keypoints, in segments between them
+SMOOTHING_UM = 2.0               # smoothing cutoff for a centerline (about one pose segment)
 
 SERIES_COLUMNS = (
     # -- as the pipeline writes them -------------------------------------------
@@ -342,6 +347,15 @@ def frame_curves(px: np.ndarray, py: np.ndarray, cutoff_segments: float | None =
     chain = np.hypot(np.diff(px[rows, 1:], axis=1), np.diff(py[rows, 1:], axis=1)).sum(axis=1)
     out["overall"][rows] = body + chain if whole_trace else out["length"][rows]
     return out
+
+
+def smoothed_curves(px: np.ndarray, py: np.ndarray, um_per_px: float | None = None,
+                    whole_trace: bool = True) -> dict[str, np.ndarray]:
+    """:func:`frame_curves` with the fixed cutoff: ``SMOOTHING_SEGMENTS``, or ``SMOOTHING_UM``
+    when ``um_per_px`` is given and the nodes are a dense centerline."""
+    if um_per_px:
+        return frame_curves(px, py, cutoff_px=SMOOTHING_UM / um_per_px, whole_trace=whole_trace)
+    return frame_curves(px, py, cutoff_segments=SMOOTHING_SEGMENTS, whole_trace=whole_trace)
 
 
 def body_frame_curves(x: np.ndarray, y: np.ndarray, centre_x: np.ndarray, centre_y: np.ndarray,
@@ -649,11 +663,14 @@ def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float) 
 def spectral_series(
     px: np.ndarray, py: np.ndarray, fps: float, window: int = DEFAULT_WINDOW,
     hop: int = DEFAULT_HOP, flow_frames: int = DEFAULT_FLOW_FRAMES, whole_trace: bool = True,
+    um_per_px: float | None = None, matlab: bool = False,
 ) -> pd.DataFrame:
     """Beat measurements (:data:`SERIES_COLUMNS`) per sliding window, indexed by centre frame.
 
     ``px``/``py`` are (n_frames, n_keypoints) on the full frame grid, NaN where undetected:
-    Head, Base, then the flagellum to its tip. ``whole_trace`` as for :func:`frame_curves`.
+    Head, Base, then the flagellum to its tip. ``whole_trace`` as for :func:`frame_curves`;
+    ``um_per_px`` marks a dense centerline, as for :func:`smoothed_curves`. ``matlab`` smooths as
+    the pipeline does.
     """
     px = np.asarray(px, dtype=float)
     py = np.asarray(py, dtype=float)
@@ -672,7 +689,8 @@ def spectral_series(
         starts = np.array([(n_frames - m) // 2])
     centres = starts + m // 2
 
-    curves = frame_curves(px, py, whole_trace=whole_trace)
+    curves = (frame_curves(px, py, whole_trace=whole_trace) if matlab
+              else smoothed_curves(px, py, um_per_px, whole_trace))
     rows = [analyse_window(curves, int(c), int(c) + m, fps) for c in starts]
     out = {c: np.array([r.get(c, np.nan) for r in rows], dtype=float) for c in SERIES_COLUMNS}
 
@@ -702,13 +720,14 @@ def track_spectral_series(
     sub: pd.DataFrame, n_keypoints: int, fps: float, window: int = DEFAULT_WINDOW,
     hop: int = DEFAULT_HOP, n_frames: int | None = None, f_start: int | None = None,
     flow_frames: int = DEFAULT_FLOW_FRAMES, whole_trace: bool = True,
+    um_per_px: float | None = None, matlab: bool = False,
 ) -> pd.DataFrame:
     """:func:`spectral_series` from one track's rows, laid on the full frame grid first."""
     sub = sub.sort_values("frame")
     frames = sub["frame"].to_numpy(dtype=int)
     if frames.size == 0:
         return spectral_series(np.empty((0, 0)), np.empty((0, 0)), fps, window, hop, flow_frames,
-                               whole_trace)
+                               whole_trace, um_per_px, matlab)
     if f_start is None:
         f_start = int(frames.min())
     if n_frames is None:
@@ -717,7 +736,7 @@ def track_spectral_series(
     ky = [f"kp_y_{k}" for k in range(n_keypoints)]
     px = _on_grid(sub, kx, int(n_frames), int(f_start))
     py = _on_grid(sub, ky, int(n_frames), int(f_start))
-    series = spectral_series(px, py, fps, window, hop, flow_frames, whole_trace)
+    series = spectral_series(px, py, fps, window, hop, flow_frames, whole_trace, um_per_px, matlab)
     series.index = pd.Index(series.index.to_numpy(dtype=int) + int(f_start), name="frame")
     return series
 

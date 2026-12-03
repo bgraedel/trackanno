@@ -76,7 +76,7 @@ _KIND = {
                          "wave_bad_window", "wave_censored", "wave_resolvable_hz",
                          "wave_window_frames", "inst_freq_sd_hz")},
     # Signal over noise: the exact flagellum has no noise, so these have no true value.
-    **{c: NONE for c in ("wave_excess", "inst_excess", "inst_confident_frac")},
+    **{c: NONE for c in ("wave_excess", "inst_excess", "inst_confident_frac", "inst_uncertain")},
     **{c: INPUT for c in ("present_frac", "conf_mean", "conf_std", "kpt_conf_mean",
                           "flagellum_complete_frac", "wave_interp_frac")},
     **{c: OUTLINE for c in ("area_mean", "area_std", "aspect_mean", "aspect_std")},
@@ -703,7 +703,8 @@ def confidence_markdown(clips: pd.DataFrame, real: pd.DataFrame | None) -> str:
                                         share(right), *reals]) + " |")
     lines += ["", "| gate | beat | clips | within 10% | real clips passing |", "|---|---|---|---|---|"]
     gates = (("`wave_excess` 8 or more", "wave_freq_hz", lambda d: d["wave_excess"] >= 8),
-             ("`inst_confident_frac` above 0", "inst_freq_hz", lambda d: d["inst_confident_frac"] > 0))
+             ("`inst_confident_frac` above 0", "inst_freq_hz", lambda d: d["inst_confident_frac"] > 0),
+             ("`inst_uncertain` 0", "inst_freq_hz", lambda d: d["inst_uncertain"] == 0))
     for label, column, gate in gates:
         for beat in ("fast", "slow"):
             d = beating[beating.beat == beat]

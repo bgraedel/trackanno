@@ -6,7 +6,7 @@ from . import embeddings as emb
 from . import trackseries as ts
 from .clipfeatures import CONTEXT_PREFIX
 from .clipseries import ABOUT
-from .instantaneous import CONFIDENT_EXCESS
+from .instantaneous import CONFIDENT_EXCESS, UNCERTAIN_EXCESS
 
 __all__ = ["describe"]
 
@@ -79,6 +79,8 @@ _NAMED = {
     "inst_freq_sd_hz": "spread of the per-frame beat frequency over the clip (Hz)",
     "inst_excess": "ridge power over the median power, median over the clip: beat confidence",
     "inst_confident_frac": f"share of frames whose beat confidence is {CONFIDENT_EXCESS:g} or more",
+    "inst_uncertain": f"1 when the clip's beat confidence is below {UNCERTAIN_EXCESS:g}: its frequency "
+                      "and direction are then often wrong",
     "inst_amp_mean": "beat amplitude along the flagellum per frame, mean (Legendre 0), median",
     "inst_amp_asym": "beat amplitude along the flagellum per frame, trend (Legendre 1), median",
     "inst_amp_para": "beat amplitude along the flagellum per frame, curvature (Legendre 2), median",

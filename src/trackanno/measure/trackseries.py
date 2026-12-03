@@ -22,7 +22,7 @@ from .clipfeatures import (
     _safe,
 )
 from ..config import Config
-from .wavespectra import segment_arcs
+from .wavespectra import SMOOTHING_UM, segment_arcs, smoothed_curves
 
 __all__ = [
     "build_series", "aggregate_window", "feature_names", "kinematic_lag",
@@ -206,15 +206,35 @@ def _turn_rate(x: np.ndarray, y: np.ndarray, lag: int) -> np.ndarray:
     return out
 
 
+def _centerline_length(px: np.ndarray, py: np.ndarray, um_per_px: float) -> np.ndarray:
+    """Flagellum length per frame of a dense centerline, NaN where a node is missing.
+
+    Chords between jittered pixels add up too long, so the smoothed curve is read as keypoints
+    are: chords ``SMOOTHING_UM`` apart, each corrected to the arc it spans.
+    """
+    curves = smoothed_curves(px, py, um_per_px)
+    out = np.full(px.shape[0], np.nan)
+    step = SMOOTHING_UM / um_per_px
+    for f in np.flatnonzero(np.isfinite(curves["length"])):
+        arc = curves["arc"][f]
+        at = np.linspace(0.0, arc[-1], max(2, round(arc[-1] / step) + 1))
+        dx = np.diff(np.interp(at, arc, curves["x"][f]))
+        dy = np.diff(np.interp(at, arc, curves["y"][f]))
+        out[f] = segment_arcs(np.hypot(dx, dy)[None], np.unwrap(np.arctan2(dy, dx))[None]).sum()
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # series
 # --------------------------------------------------------------------------- #
 def build_series(
-    sub: pd.DataFrame, cfg: Config, fps: float, f_start: int, n_frames: int
+    sub: pd.DataFrame, cfg: Config, fps: float, f_start: int, n_frames: int,
+    um_per_px: float | None = None,
 ) -> pd.DataFrame:
     """Per-frame quantities for one track on a frame grid starting at ``f_start``, NaN where undetected.
 
     Rates are per second over :func:`kinematic_lag`, so :func:`aggregate_window` needs this ``fps``.
+    ``um_per_px`` marks the keypoints as a dense centerline (see :func:`_centerline_length`).
     """
     sub = sub.sort_values("frame")
     dt = 1.0 / max(fps, 1e-6)
@@ -314,7 +334,9 @@ def build_series(
         dx, dy = np.diff(px[:, 1:], axis=1), np.diff(py[:, 1:], axis=1)
         seg = segment_arcs(np.hypot(dx, dy), np.unwrap(np.arctan2(dy, dx), axis=1))
         complete = np.isfinite(seg).all(axis=1)
-        cols["flagellum_len"] = np.where(complete, seg.sum(axis=1), np.nan)
+        length = (_centerline_length(px, py, um_per_px) if um_per_px and n_kpts >= 4
+                  else seg.sum(axis=1))
+        cols["flagellum_len"] = np.where(complete, length, np.nan)
         cols["flagellum_complete"] = complete.astype(float)
 
         # -- translocation of the Head-Base midpoint, NaN unless both are seen -- #

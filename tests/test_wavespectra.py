@@ -93,7 +93,7 @@ def test_every_output_matches_matlab(key: str) -> None:
     """
     case, frames = key.rsplit("_", 1)
     px, py = gb.keypoints(case, int(frames))
-    got = spectral_series(px, py, FPS, window=int(frames), hop=int(frames)).iloc[0]
+    got = spectral_series(px, py, FPS, window=int(frames), hop=int(frames), matlab=True).iloc[0]
     expected = MATLAB[key]
     for column, want in expected.items():
         if column in FREQUENCIES:
@@ -413,9 +413,11 @@ def test_phase_linearity_is_one_only_for_an_exactly_flat_phase() -> None:
 
 
 def test_a_flagellum_smoothed_straight_has_no_direction() -> None:
+    """The pipeline's spline makes a weak wave a line; the fixed cutoff keeps it."""
     px, py = travelling_wave(150, freq_hz=12.0, amplitude=0.004)
-    s = spectral_series(px, py, FPS, 75, 75)
+    s = spectral_series(px, py, FPS, 75, 75, matlab=True)
     assert s["wave_direction"].isna().all() and s["wave_wavelength_px"].isna().all()
+    assert (spectral_series(px, py, FPS, 75, 75)["wave_direction"] == 1.0).all()
 
 
 def test_a_centerline_judges_frames_on_the_flagellum_alone() -> None:

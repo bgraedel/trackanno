@@ -2,7 +2,7 @@
 
 The flagellum is the spline through the keypoints, smoothed with a fixed cutoff of one segment between
 keypoints, or of ``SMOOTHING_UM`` along a dense centerline (the same in x and y, so the cell's
-orientation does not matter), and its tangent angle is taken
+orientation does not matter; :func:`wavespectra.smoothed_curves`), and its tangent angle is taken
 per frame at ``N_POINTS`` along 0.9 of that frame's length. After a 1 Hz high-pass, each point's angle goes
 through a Morlet transform (omega0 = 6) on a log grid of frequencies. The ridge is the frequency path
 through the power summed along s that pays ``JUMP_COST`` per octave it moves. At the ridge each frame
@@ -21,16 +21,15 @@ from scipy.signal import butter, sosfiltfilt
 
 from . import wavespectra as ws
 from .clipfeatures import BEAT_F_MIN_HZ, _on_grid
+from .wavespectra import SMOOTHING_SEGMENTS, SMOOTHING_UM
 
 __all__ = [
     "beat_series", "beat_from_curves", "track_beat_series", "window_values", "angle_field",
     "track_beat_power", "BeatPower", "SERIES_COLUMNS", "CLIP_COLUMNS",
-    "CONFIDENT_EXCESS",
+    "CONFIDENT_EXCESS", "UNCERTAIN_EXCESS", "SMOOTHING_SEGMENTS", "SMOOTHING_UM",
 ]
 
 N_POINTS = 100                   # points along 0.9 L
-SMOOTHING_SEGMENTS = 1.0         # smoothing cutoff for keypoints, in segments between them
-SMOOTHING_UM = 2.0               # smoothing cutoff for a centerline (about one pose segment)
 OMEGA0 = 6.0                     # Morlet: the window spans about one period per radian of omega0
 F_LOW = 1.5                      # Hz, lowest ridge frequency
 F_HIGH_SHARE = 0.35              # of the frame rate, highest ridge frequency
@@ -42,6 +41,9 @@ NO_BEAT_RAD = 1e-9               # ridge amplitude below which a frame has no be
 # (validated with jitter: frequency within 10% in 99.95% of beating frames, direction right in 99%;
 # still cells stay below 22). Slow beats read lower, so it only sets inst_confident_frac.
 CONFIDENT_EXCESS = 30.0
+# A clip whose inst_excess is below it is marked inst_uncertain: its frequency is within 10% in about
+# half of such simulated clips, against more than 90% above it.
+UNCERTAIN_EXCESS = 5.0
 
 SERIES_COLUMNS = (
     "inst_freq_hz", "inst_excess", "inst_amp_mean", "inst_amp_asym", "inst_amp_para",
@@ -50,8 +52,9 @@ SERIES_COLUMNS = (
 )
 # Per clip: the median of each series column over its frames inside the cone of influence, or over
 # all its frames when none is inside (all frames always for the shape columns), and the spreads and
-# confident share.
-CLIP_COLUMNS = SERIES_COLUMNS + ("inst_freq_sd_hz", "inst_angle_sd", "inst_confident_frac")
+# confident share, and whether the clip's beat is uncertain.
+CLIP_COLUMNS = SERIES_COLUMNS + ("inst_freq_sd_hz", "inst_angle_sd", "inst_confident_frac",
+                                 "inst_uncertain")
 _SHAPE_COLUMNS = ("inst_angle_mean", "inst_curvature_mean", "inst_excess")
 
 
@@ -269,9 +272,7 @@ def _curves(px: np.ndarray, py: np.ndarray, um_per_px: float | None):
     py = np.asarray(py, dtype=float)
     if px.ndim != 2 or px.shape != py.shape or px.shape[1] < 4 or px.shape[0] == 0:
         return None
-    if um_per_px:
-        return ws.frame_curves(px, py, cutoff_px=SMOOTHING_UM / um_per_px)
-    return ws.frame_curves(px, py, cutoff_segments=SMOOTHING_SEGMENTS)
+    return ws.smoothed_curves(px, py, um_per_px)
 
 
 def beat_series(px: np.ndarray, py: np.ndarray, fps: float,
@@ -353,4 +354,6 @@ def window_values(series: pd.DataFrame | None, f_start: int, f_end: int) -> dict
         angle = rows["inst_angle_mean"].to_numpy(dtype=float)
         if np.isfinite(angle).sum() >= 2:
             out["inst_angle_sd"] = float(np.nanstd(angle))
+    if np.isfinite(out["inst_excess"]):
+        out["inst_uncertain"] = float(out["inst_excess"] < UNCERTAIN_EXCESS)
     return out
