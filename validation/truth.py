@@ -50,3 +50,90 @@ def physical_truth(mode: str, freq: float, wavelength_px: float, length_px: floa
     return {"wave_freq_hz": freq, "wave_wavelength_px": wavelength_px,
             "wave_direction": direction, "wave_speed_px_s": direction * wavelength_px * freq,
             "wave_length_px": length_px}
+
+
+
+def exact_beat(theta: np.ndarray, s: np.ndarray, length_px: float, fps: float, freq: float,
+               n_points: int, sign: float = 1.0) -> dict:
+    """The beat over these frames straight from the exact angle (frames x s), with no smoothing:
+    at ``n_points`` points along the first 0.9 of the flagellum, a least-squares sinusoid at the
+    simulator's frequency plus a constant per point. ``sign`` is the track's sign of the mean
+    angle, as the per-frame readout sets it. Without a beat (``freq`` NaN) the amplitudes are 0."""
+    u = np.linspace(0.0, ws.LENGTH_SHARE, n_points)
+    angle = np.array([np.interp(u, s, row) for row in theta])
+    ds = ws.LENGTH_SHARE * length_px / (n_points - 1)
+    arc = np.arange(n_points) * ds
+    weights = ws._trapz_weights(arc)
+    mean_angle = angle.mean(axis=0)
+    out = {"angle": angle, "ds": ds, "arc": arc,
+           "angle_mean": float(np.median(sign * angle.mean(axis=1))),
+           "angle_sd": float(np.std(sign * angle.mean(axis=1))),
+           "curvature": float(np.median(np.abs(np.diff(angle, axis=1)).mean(axis=1) / ds)),
+           "static_mean": float(np.abs(mean_angle) @ weights / length_px),
+           "angular_amp": float(((angle.max(axis=0) - angle.min(axis=0)) / 2.0).max())}
+    static_c = inst._legendre_rows(mean_angle[None])[0]
+    flip = -1.0 if static_c[0] < 0 else 1.0
+    out["static_asym"], out["static_para"] = flip * static_c[1], flip * static_c[2]
+    x, y = ws._cumulative_xy(angle, ds)
+    spatial = ws._spatial_amplitudes(x, y)
+    out.update(disp_mean=float(spatial.mean()), disp_max=float(spatial.max()),
+               disp_tip=float(spatial[-1]))
+    if not np.isfinite(freq):
+        out.update(amp_mean=0.0, amp_asym=0.0, amp_para=0.0, amp_integral=0.0)
+        return out
+    t = np.arange(angle.shape[0]) / fps
+    omega = 2.0 * np.pi * freq
+    design = np.column_stack([np.ones_like(t), np.cos(omega * t), np.sin(omega * t)])
+    coef = np.linalg.lstsq(design, angle, rcond=None)[0]
+    beat = coef[1] - 1j * coef[2]
+    amp = np.abs(beat)
+    # Where the beat has no amplitude (the Base) its phase is undefined: take the nearest one.
+    live = amp > 1e-3 * amp.max() if amp.max() > 0 else np.ones(amp.size, bool)
+    phase = np.interp(arc, arc[live], np.unwrap(np.angle(beat[live])))
+    a_c = inst._legendre_rows(amp[None])[0]
+    p_c = inst._legendre_rows(phase[None])[0]
+    slope, rsq = ws._phase_line(phase, arc)
+    out.update(amp_mean=a_c[0], amp_asym=a_c[1], amp_para=a_c[2],
+               amp_integral=float(amp @ weights), phase_asym=p_c[1], phase_para=p_c[2],
+               phase_slope=float(slope), phase_rsq=float(rsq),
+               phase_cycles=float(np.ptp(phase) / (2.0 * np.pi)))
+    out["wavelength"] = (2.0 * np.pi / abs(slope)
+                         if abs(slope) > 1e-12 and np.ptp(phase) > ws._NO_WAVE_RAD else np.nan)
+    return out
+
+
+def tip_angles(theta: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Per frame, the Base-to-Tip direction against the Head-Base axis, from the exact angle."""
+    x = np.trapezoid(np.cos(theta), s, axis=1)
+    y = np.trapezoid(np.sin(theta), s, axis=1)
+    return np.unwrap(np.arctan2(y, x))
+
+
+def swim_rates(state: dict, fps: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per frame: the simulator's swimming speed (px/s) and turning rate (rad/s), central
+    differences of its position and orientation before the body rocks with the beat."""
+    speed = np.hypot(*np.gradient(state["swim_centre"], axis=0).T) * fps
+    omega = np.gradient(state["swim_orientation"]) * fps
+    return speed, omega
+
+
+def swim_truth(state: dict, speed: np.ndarray, omega: np.ndarray, lo: int, hi: int,
+               immotile_px_s: float) -> dict:
+    """The swimming over frames [lo, hi), as each motion column defines it."""
+    v, w = speed[lo:hi], omega[lo:hi]
+    centre = state["swim_centre"][lo:hi]
+    path = float(np.hypot(*np.diff(centre, axis=0).T).sum())
+    net = float(np.hypot(*(centre[-1] - centre[0])))
+    gyration = float(np.sqrt(np.mean(((centre - centre.mean(axis=0)) ** 2).sum(axis=1))))
+    moving = w[v > 1e-9]                  # a heading needs a move
+    out = {"speed_mean": v.mean(), "speed_median": np.median(v),
+           "speed_p90": np.percentile(v, 90), "speed_std": v.std(), "speed_max": v.max(),
+           "immotile_frac": float((v < immotile_px_s).mean()),
+           "rotation_abs_mean": float(np.abs(w).mean()), "net_displacement": net,
+           "path_length": path, "straightness": net / path if path > 0 else np.nan,
+           "radius_gyration": gyration}
+    if moving.size >= 2:
+        out.update(turn_abs_mean=float(np.abs(moving).mean()),
+                   turn_abs_p90=float(np.percentile(np.abs(moving), 90)),
+                   turn_std=float(moving.std()))
+    return out

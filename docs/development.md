@@ -23,6 +23,17 @@ three workers; see [measurements.md](measurements.md)):
 uv run python validation/run.py --simulator PATH/synthetic_leishmania.py --out OUT --workers 3
 ```
 
+The accuracy of every clip column runs as SLURM arrays (about two minutes per 20 cells on four
+CPUs). The yardstick for R and off is the labelled clips of a real project. Merge every run,
+then put them on one page:
+
+```bash
+SIM=PATH/synthetic_leishmania.py ROOT=OUT bash validation/accuracy_sweep.sh
+uv run python validation/real_table.py --config PROJECT/config.yaml --out REAL.parquet
+for d in OUT/*/; do uv run python validation/accuracy.py merge --parts "$d" --out "$d/report" --real REAL.parquet; done
+uv run python validation/accuracy.py report real=OUT/real/report fps50=OUT/fps50/report --out docs/accuracy.md
+```
+
 To compare tiled and whole-frame detection on a real movie:
 
 ```bash

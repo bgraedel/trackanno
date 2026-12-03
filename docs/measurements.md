@@ -203,61 +203,126 @@ of their own.
 
 ### Against the simulator
 
-`validation/run.py` tracks random cells from the synthetic Leishmania simulator as keypoints, with
-the jitter measured on real data (0.3 px on Head and Base, 0.6 px along the flagellum), 3% dropped
-frames, 0.5% dropped keypoints and random detector confidences. Each beat column is compared with
-the same analysis run on the simulator's exact flagellum over the same frames, smoothing
-included; frequency, wavelength, direction and length are also compared with the simulator's
-own parameters.
+`validation/accuracy.py` measures simulated cells as the feature table does and compares every
+clip column with what the cell did. `validation/accuracy_sweep.sh` runs it as SLURM arrays, and
+its `report` command puts the runs on one page: [accuracy.md](accuracy.md) has every column.
 
-    uv run python validation/run.py --simulator PATH/synthetic_leishmania.py --out OUT --workers 3
+    uv run python validation/accuracy.py simulate --simulator PATH/synthetic_leishmania.py --out OUT/part_0000 --cells 20 --noise real --centerline
+    uv run python validation/accuracy.py merge --parts OUT --out OUT/report --real REAL_FEATURES.parquet
 
-Results (250 cells, 4835 windows of 0.75 s with a resolvable beat, 100 fps, 0.325 um/px; p90 of
-the absolute error, relative where marked %):
+* **Truth.** Frequency, direction and length are the simulator's parameters. Amplitude, phase,
+  wavelength and static shape come from its exact tangent angle, unsmoothed: a least-squares
+  sinusoid at the true frequency at each point of the first 0.9 of the flagellum. Motion is its
+  swimming before the body rocks with the beat; input columns are what was fed in. Columns that
+  describe the analysis (fit errors, bad windows, window length) take the same analysis of the
+  exact flagellum. `wave_excess`, `inst_excess` and `inst_confident_frac` have no true value.
+* **Noise.** Keypoint error as measured on frozen real cells: 0.5 to 1.6 px RMS, growing towards
+  the Tip, correlated in time (lag one 0.45 along the chain, 0.70 across) and between neighbouring
+  nodes (0.65); 3% of frames and 0.5% of keypoints dropped. A second run uses white noise of
+  0.3 px on Head and Base and 0.6 px on the flagellum.
+* **Runs.** 490 cells (10,574 clips of 50 frames) at 100 fps and 0.325 um/px with each noise.
+  With the measured noise, about 200 cells each at 50 fps, at 200 fps, at 0.65 um/px, with
+  tip-to-base beats of 24 to 40 Hz and with turning up to 8 rad/s. Cells that switch beat type too
+  often for a clip to hold one beat (10 of 500) drop out.
+* **Off.** The share of clips whose error exceeds the spread (IQR / 1.349) of that column among
+  291 labelled real clips (100 fps, 20x) of the matching behaviour: tip-to-base for fast beats,
+  base-to-tip for slow, frozen for still. It counts clips wrong by more than real cells differ.
+* **Resolvable.** At least 2.5 cycles in the 0.75 s window and a wavelength of at least 2.5
+  keypoint spacings (0.42 L). A third of the simulator's slow beats are shorter waves, which eight
+  keypoints cannot sample (see Limits); keypoints cannot tell whether real base-to-tip waves are
+  that short.
 
-| column | clean keypoints | with jitter and dropouts |
-|---|---|---|
-| `wave_freq_hz` | 0% | 5.9% (one bin is 1.3 Hz) |
-| `wave_amp_mean`, `wave_amp_integral` | 12%, 12% | 26%, 27% (median -4.7%, -2.8%) |
-| `wave_amp_asym`, `wave_amp_para` | 0.06, 0.10 | 0.08, 0.12 |
-| `wave_phase_asym`, `wave_phase_para` | 0.33, 0.29 rad | 0.45, 0.35 rad |
-| `wave_phase_rsq`, `wave_phase_cycles` | 0.03, 0.11 | 0.12, 0.16 |
-| `wave_static_mean` | 0.018 rad | 0.037 rad |
-| `wave_freq_dominance`, `wave_fit_error`, `wave_xy_fit_error` | 0.02, 0.02, 0.007 | 0.17, 0.20, 0.035 |
-| `wave_disp_amp_max`, `wave_angular_amp` | 41%, 19% | 110%, 114% (median +26%, +20%) |
-| `wave_length_px` | 1.7% | 5.8% |
-| `wave_bad_window` | 99.8% agree | 91% agree |
-| `wave_direction` (against the simulator) | 94% right | 97.5% right |
-| `wave_flow_direction` | 99.9% right | 94% right |
+With the measured noise at 100 fps (p90 of the error, relative where marked %, or the median
+error where a column reads off-centre):
 
-Medians of the signed errors are within 2% (0.05 rad for angles) unless given; jitter also raises
-`wave_fit_error` and lowers `wave_freq_dominance` by 0.05 (median). Clean keypoints miss only what
-six segments cannot carry; jitter mainly inflates the amplitudes taken over all frames
-(`wave_disp_amp_*`, `wave_angular_amp`) and marks short flagella bad (see Limits).
-`wave_excess` is the confidence of a window: at 8 or more (56% of beating windows) the frequency
-is within one bin of the simulator's in 99.7% and the direction right in 96%; below 3 (15%)
-neither is better than chance. No window of a still cell reaches 8.
+| column | fast beats | slow beats | use |
+|---|---|---|---|
+| `inst_freq_hz` | 1.4%, 1% off | 33%, 9% off (resolvable 3.8%, 6% off) | yes; check `inst_excess` |
+| `wave_freq_hz` and its thirds | 4.4 to 8.5%, 3 to 5% off | 117 to 157%, 16 to 20% off | fast beats |
+| `inst_direction`, `wave_direction`, `wave_flow_direction` | resolvable: 98 to 99% right | resolvable: 91 to 94% right | resolvable waves (74 to 80% right over all slow clips) |
+| `inst_angle_mean`, `inst_angle_sd`, `wave_static_mean`, `wave_static_asym`, `tip_angle_std` | 0% off | 0 to 6% off | yes |
+| `inst_amp_mean` | 42% (resolvable 16%), 9% off | 87% (resolvable 38%), 28% off (5%) | resolvable waves |
+| `inst_amp_asym`, `inst_phase_asym`, `inst_phase_slope`, `inst_wavelength_px` | resolvable: 1 to 3% off | resolvable: 2 to 14% off | resolvable waves |
+| `wave_amp_mean`, `wave_amp_integral`, `wave_angular_amp` | median 14 to 28% low, 19 to 44% off | median 8 to 31% low, 21 to 35% off | not as amplitudes |
+| `wave_disp_amp_*` | median 55 to 86% high | median 58 to 68% high | ranks only |
+| `wave_phase_*`, `wave_wavelength_*`, `wave_speed_px_s`, `wave_amp_asym`, `wave_amp_para` | 11 to 90% off | 14 to 84% off | no |
+| `inst_amp_para`, `inst_phase_para`, `inst_curvature_mean` | 24 to 31% off | 16 to 34% off | no |
+| `body_speed_*`, `body_net_displacement`, `body_path_length`, `body_radius_gyration` | 0.6 to 7.2 px or px/s, 0% off | 0.3 to 6.5, 0 to 1% off | yes, for moving cells |
+| `body_len_mean`, `flagellum_len_mean`, `wave_length_px` | 2.5%, 7.8%, 8.5% | 2.8%, 13%, 14% | yes |
+| `body_len_std`, `flagellum_len_std`, `flagellum_len_cv` | true 0, read 0.9 px, 1.5 px, 0.03 | 0.9 px, 2.9 px, 0.07 | jitter, not the cell |
+| box columns (`speed_*`, `turn_*`, `path_length`, ...) | 0 to 21% off | 17 to 56% off | prefer `body_*` |
+| `immotile_frac`, `body_immotile_frac` | 9%, 0% off | 60%, 36% off | not for slow swimmers |
 
-Trajectory and shape over the same cells (50-frame clips, p90 of the absolute error with jitter).
-Motion is compared with the same estimator on the simulator's exact body centre and axis, the
-flagellum length with the simulator's own, and keypoint descriptors with the noise-free keypoints:
+Still cells read the noise: `body_speed_mean` 4.4 px/s, `inst_angle_sd` 0.15 rad and
+`body_path_length` 2.2 px over a clip.
 
-| column | error |
-|---|---|
-| `body_speed_mean`, `body_speed_median` | 1.0 px/s |
-| `body_rotation_speed` | 0.03 rad/s |
-| `body_turn_abs_mean` | 0.6 rad/s (the noise floor of a heading over 0.1 s) |
-| `body_net_displacement`, `body_path_length` | 0.5 px |
-| `body_straightness`, `straightness` | 0.03, 0.05 |
-| `body_immotile_frac`, `immotile_frac` | 0.13, 0.10 |
-| `flagellum_len_mean` | 9.5% (median -0.1%; the tail is waves too short to resolve) |
-| `body_len_mean`, `shape_extent_mean` | 2.5%, 0.4% |
-| `tip_angle_std` | 0.02 rad |
+The `wave_*` columns follow the MATLAB pipeline's spline smoothing, which flattens the phase along
+the flagellum (`wave_phase_slope` 18 to 40% shallow on clean keypoints, so `wave_wavelength_px`
+reads long) and lowers the amplitude (`wave_amp_mean` 22 to 32% low). With the per-frame readout's
+one-segment filter in its place, the same analysis reads the phase slope within 3% on resolvable
+waves; where the body axis ends makes no difference. The `inst_*` columns use that filter and read
+the same quantities without bias on clean keypoints.
+
+Columns that describe the analysis follow the noise more than the cell. With the measured noise
+the pipeline's 10% length test drops frames of slow beats: `wave_window_frames` falls from 75 to a
+median of 30, `wave_bad_window` agrees with the exact flagellum's in 30% of slow clips (70% of
+fast ones), and the frequency loses resolution with the window. Real base-to-tip clips keep a
+median of 23 frames.
+
+**Real clips are harder.** Frozen real cells read about twice the amplitude and speed the measured
+noise gives a still simulated cell (`inst_amp_mean` 0.23 against 0.13 rad, `body_speed_mean` 9.9
+against 4.4 px/s, `body_rotation_speed` 1.2 against 0.3 rad/s), and real beats stand out less: the
+median `inst_excess` is 5 to 6 on real beating clips, against 20 (slow) and 59 (fast) simulated.
+The noise spectrum does match: on frozen cells `inst_freq_hz` reads 2.9 Hz, against 7.3 Hz with
+the measured noise and 31 Hz with white noise. Read the simulated errors as a best case and judge
+real clips by their own confidence:
+
+| `inst_excess` | `inst_freq_hz` within 10% (simulated) | direction right (all waves) | real base-to-tip | real tip-to-base |
+|---|---|---|---|---|
+| below 3 | 36% | 50% | 16% | 11% |
+| 3 to 5 | 63% | 66% | 30% | 32% |
+| 5 to 10 | 92% | 74% | 26% | 21% |
+| 10 to 30 | 99.7% | 89% | 24% | 18% |
+| 30 or more | 100% | 92% | 4% | 19% |
+
+`wave_freq_hz` needs a `wave_excess` of 8 for 94% of clips within 10% (100% fast, 76% slow); 37%
+of real base-to-tip and 25% of tip-to-base clips reach it. `inst_confident_frac` is stricter than
+needed: simulated clips with any confident frame are within 10% in 99.99%, those without in 79%,
+but 85% of real beating clips have none.
+
+Under other conditions (see [accuracy.md](accuracy.md) for every column):
+
+* **Frame rate.** At 50 fps the simulator's fast beats (15 to 28 Hz) reach the Nyquist frequency:
+  on fast clips `inst_freq_hz` is 13.5% off, `inst_amp_mean` 49% and the direction right in 77%
+  (resolvable). 200 fps reads like 100 fps.
+* **Pixel size.** At 0.65 um/px (a 27 px flagellum) fast-beat frequency holds (1% off), slow beats
+  lose (16%), and shape columns suffer: `inst_amp_mean` 15% and 36% off, `inst_curvature_mean` 55
+  to 61%, `body_turn_abs_mean` on slow cells 100%. Real cells at 20x lie between the two scales
+  (a 37 to 40 px flagellum, against 54 px simulated).
+* **Fast beats.** Tip-to-base beats of 24 to 40 Hz read as well as slower ones: `inst_freq_hz`
+  p90 1.6%, 1% off; `wave_freq_hz` 11% off.
+* **Turning.** For cells turning at up to 8 rad/s (median 4.2), `body_rotation_speed` is within
+  0.11 rad/s (p90) and `body_turn_abs_mean` within 1.0 rad/s. The box centre sweeps around a
+  turning cell, so `speed_mean` reads 49 px/s fast (median). In the other runs cells hardly turn
+  (0.15 rad/s), and `body_rotation_speed` reads the body's rocking with the beat, 0.15 to 0.27
+  rad/s.
+* **White noise.** White noise of 0.3 and 0.6 px, though smaller, has power at the beat
+  frequency: slow-beat `inst_freq_hz` p90 rises from 33% to 307% (18% off).
+* **Centerline.** A 129-node centerline with the same noise (assumed: no centerline model's error
+  has been measured) reads fast beats as keypoints do (`inst_amp_mean` p90 12%) and slow ones
+  worse (58% on resolvable waves, against 38%). `flagellum_len_mean` sums every jittered node and
+  reads 76 to 82% long (p90).
 
 ### Beat per frame
 
-The same 250 cells, frame by frame: 70,615 frames inside one beat type with a resolvable wave,
-against the simulator's beat at that frame. The windowed estimate is the window centred on the
+`validation/run.py` tracks 250 simulated cells with white jitter (0.3 px on Head and Base, 0.6 px
+along the flagellum), 3% dropped frames and 0.5% dropped keypoints. It is deterministic, so a
+rerun reproduces the numbers below.
+
+    uv run python validation/run.py --simulator PATH/synthetic_leishmania.py --out OUT --workers 3
+
+Frame by frame: 70,615 frames inside one beat type with a resolvable wave, against the simulator's
+beat at that frame. The windowed estimate is the window centred on the
 frame. Frames without a value count as wrong.
 
 | estimate | frequency within 10% | within 5% | direction right |
@@ -354,9 +419,12 @@ On powa_large (670 labelled clips, 2-fold leave-movie-out), real beats are slow 
   the same on such movies. It smooths a flagellum whose sideways swing is within about 1 px to a
   straight line (6 of 86 simulated windows), and it smooths x and y separately, so turning a cell
   by 45 degrees in the image changes its wavelength by up to 9%. The per-frame columns avoid both.
-* **Keypoint jitter.** Read `wave_excess` as the confidence of a window; below 3 the beat is lost
-  in the noise. Jitter moves the per-frame length of a short flagellum by more than the 10% the
-  pipeline allows, so a quarter of windows on flagella under 30 px are marked bad (3% above that).
-  Turning below about 0.5 rad/s cannot be told from straight swimming over 0.1 s.
+* **Keypoint jitter.** Read `inst_excess` (`wave_excess` for the window) as the confidence of a
+  clip; below 5 (8) the frequency is often lost in the noise. Jitter moves the per-frame length of
+  a flagellum by more than the 10% the pipeline allows: with white jitter a quarter of windows on
+  flagella under 30 px are marked bad (3% above that), with the noise measured on real cells the
+  windows of slow beats keep a median of 30 of 75 frames. The spread of a length over a clip
+  (`*_len_std`, `flagellum_len_cv`) is mostly this jitter. Turning below about 0.5 rad/s cannot be
+  told from straight swimming over 0.1 s.
 * **Units.** Lengths and speeds are in px, so features from movies at different magnifications are
   not comparable, and `IMMOTILE_PX_PER_SEC` (10 px/s) assumes about 0.3 um/px.
