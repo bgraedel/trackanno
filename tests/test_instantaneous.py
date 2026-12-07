@@ -201,7 +201,7 @@ def test_magnification_changes_nothing_but_lengths() -> None:
     px, py = travelling_wave(300, freq_hz=9.3, wavelength_ratio=0.9, noise_px=0.3, seed=4)
     a, b = inst.beat_series(px, py, FPS), inst.beat_series(3.0 * px, 3.0 * py, FPS)
     for col in ("inst_freq_hz", "inst_excess", "inst_amp_mean", "inst_amp_asym", "inst_amp_para",
-                "inst_phase_asym", "inst_phase_para", "inst_direction", "inst_angle_mean"):
+                "inst_phase_asym", "inst_direction", "inst_angle_mean"):
         assert np.allclose(a[col], b[col], rtol=1e-6, atol=1e-9, equal_nan=True), col
     assert np.allclose(a["inst_phase_slope"], 3.0 * b["inst_phase_slope"], equal_nan=True)
     assert np.allclose(3.0 * a["inst_wavelength_px"], b["inst_wavelength_px"], equal_nan=True)

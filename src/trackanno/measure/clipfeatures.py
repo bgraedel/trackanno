@@ -15,7 +15,7 @@ from ..config import FIXED_SETTINGS, Config
 from ..video.movies import pixel_size_um
 from . import embeddings as emb
 
-# Frames between spectral estimates, and the support of the wave_flow columns.
+# Frames between spectral estimates, and the support of wave_flow.
 SPECTRAL_HOP = FIXED_SETTINGS["spectral.hop"]
 FLOW_FRAMES = FIXED_SETTINGS["spectral.flow_frames"]
 
@@ -28,9 +28,6 @@ CLIP_FEATURES_KEY_FILE = "clip_features.key"
 CONTEXT_PREFIX = "ctx_"
 
 # Rates are per second so movies at different frame rates stay comparable.
-# Below this a cell is not translocating; in px/s, so it depends on magnification (about 3 um/s
-# at 0.325 um/px), and well above the 1-2.5 px/s that keypoint jitter leaves in the lagged speed.
-IMMOTILE_PX_PER_SEC = 10.0
 # Measured about 0.3 px on body points and 0.5-0.8 px on flagellum points.
 LOCALISATION_NOISE_PX = 0.5
 KINEMATIC_LAG_S = 0.1         # rates are changes over this span, not per frame
@@ -389,7 +386,7 @@ def cached_clip_features(cfg: Config) -> pd.DataFrame | None:
 
 
 # Bump whenever a feature's meaning changes, not only when columns change.
-FEATURE_VERSION = 16
+FEATURE_VERSION = 20
 
 # Carried in the table, never fed to a model.
 META_COLUMNS = (
@@ -402,11 +399,12 @@ FEATURE_GROUPS: dict[str, dict] = {
     "kinematic": {
         "needs": None,
         "label": "trajectory and shape",
-        "about": "Speed, straightness, turning, box area and aspect. Computed "
-                 "from the per-frame box alone, so always available.",
+        "about": "Speed, path and straightness of the cell, box area and aspect. The cell "
+                 "moves with its Head-Base midpoint, or with the box centre without "
+                 "keypoints, so always available.",
         "prefixes": (
-            "speed_", "immotile_frac", "path_length", "net_displacement",
-            "straightness", "radius_gyration", "turn_", "area_", "aspect_",
+            "speed_", "path_length", "net_displacement",
+            "straightness", "radius_gyration", "area_", "aspect_",
             "present_frac", "conf_",
         ),
     },
@@ -414,8 +412,7 @@ FEATURE_GROUPS: dict[str, dict] = {
         "needs": "pose",
         "label": "body and flagellum",
         "about": "Body and flagellum length, keypoint shape, the tip's angle to the body, "
-                 "and translocation and rotation of the cell body rather than the box "
-                 "centroid. Needs keypoints.",
+                 "and rotation of the cell body. Needs keypoints.",
         "prefixes": (
             "kpt_", "body_", "flagellum_", "tip_", "shape_",
         ),

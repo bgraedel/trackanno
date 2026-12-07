@@ -47,7 +47,7 @@ UNCERTAIN_EXCESS = 5.0
 
 SERIES_COLUMNS = (
     "inst_freq_hz", "inst_excess", "inst_amp_mean", "inst_amp_asym", "inst_amp_para",
-    "inst_phase_asym", "inst_phase_para", "inst_phase_slope", "inst_wavelength_px",
+    "inst_phase_asym", "inst_phase_slope", "inst_wavelength_px",
     "inst_direction", "inst_angle_mean", "inst_curvature_mean",
 )
 # Per clip: the median of each series column over its frames inside the cone of influence, or over
@@ -208,7 +208,7 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
                 "inst_freq_hz": advance * fps / (2.0 * np.pi),
                 "inst_excess": np.where(inside, power[np.arange(n), path] / median, np.nan),
                 "inst_amp_mean": a_c[:, 0], "inst_amp_asym": a_c[:, 1], "inst_amp_para": a_c[:, 2],
-                "inst_phase_asym": p_c[:, 1], "inst_phase_para": p_c[:, 2],
+                "inst_phase_asym": p_c[:, 1],
                 "inst_phase_slope": slope,
                 "inst_wavelength_px": np.where(slope != 0, 2.0 * np.pi / np.abs(slope), np.nan),
                 "inst_direction": -np.sign(slope),

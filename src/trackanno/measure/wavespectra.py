@@ -47,13 +47,14 @@ MAX_BRIDGED = 0.2                # more bridged frames than this marks a bad win
 DENSE_POINTS = 128
 SMOOTHING_SEGMENTS = 1.0         # smoothing cutoff for keypoints, in segments between them
 SMOOTHING_UM = 2.0               # smoothing cutoff for a centerline (about one pose segment)
+REFINE_STEPS = 20                # points per frequency bin the peak is refined on
 
 SERIES_COLUMNS = (
     # -- as the pipeline writes them -------------------------------------------
     "wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz", "wave_freq_distal_hz",
-    "wave_amp_mean", "wave_amp_asym", "wave_amp_para", "wave_amp_integral",
-    "wave_phase_asym", "wave_phase_para", "wave_phase_rsq", "wave_phase_cycles",
-    "wave_static_mean", "wave_freq_dominance", "wave_fit_error", "wave_xy_fit_error",
+    "wave_amp_mean", "wave_amp_asym", "wave_amp_integral",
+    "wave_phase_asym", "wave_phase_rsq", "wave_phase_cycles",
+    "wave_static_mean", "wave_fit_error", "wave_xy_fit_error",
     "wave_disp_amp_max", "wave_angular_amp", "wave_length_px", "wave_bad_window",
     # -- read off the same analysis --------------------------------------------
     "wave_phase_slope", "wave_wavelength_px", "wave_wavelength_ratio", "wave_direction",
@@ -531,8 +532,33 @@ def _xy_fit_error(x, y, xr, yr, s, t) -> float:
     return float(np.sqrt(err / ref)) if ref > 0 else np.nan
 
 
-def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float) -> dict:
-    """The pipeline's outputs for frames [lo, hi), as ``wave_*`` columns."""
+def _refined_peak(angles: np.ndarray, weights: np.ndarray, fps: float, bin_hz: float,
+                  centre_hz: float) -> tuple[float, np.ndarray]:
+    """The frequency within a bin of ``centre_hz`` where the summed magnitude along s peaks, and
+    each point's complex amplitude there (as the FFT's, unscaled)."""
+    n = angles.shape[0]
+    t = np.arange(n) / fps
+    grid = centre_hz + bin_hz * np.linspace(-1.0, 1.0, 2 * REFINE_STEPS + 1)
+    grid = grid[grid > 0]
+    spectra = np.exp(-2j * np.pi * grid[:, None] * t[None, :]) @ angles
+    score = np.abs(spectra) @ weights
+    j = int(np.argmax(score))
+    best = float(grid[j])
+    if 0 < j < grid.size - 1:
+        a, b, c = score[j - 1], score[j], score[j + 1]
+        bend = a - 2.0 * b + c
+        if bend < 0:
+            best += 0.5 * (a - c) / bend * (grid[1] - grid[0])
+    return best, np.exp(-2j * np.pi * best * t) @ angles
+
+
+def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float,
+                   refine: bool = True) -> dict:
+    """The pipeline's outputs for frames [lo, hi), as ``wave_*`` columns.
+
+    ``refine`` reads frequency, amplitude and phase at the spectral peak rather than at its bin,
+    so a beat between two bins neither steps in frequency nor loses amplitude.
+    """
     out: dict[str, float] = {}
     lengths = curves["length"][lo:hi]
     overall = curves["overall"][lo:hi]
@@ -596,9 +622,26 @@ def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float) 
     proximal, distal = s < third, s >= 2 * third
     profile = windowed[k0]
     phase = np.unwrap(np.angle(spec[k0]))
+    freq = {"all": freqs[k0]}
+    for name, cols in (("proximal", proximal), ("central", ~(proximal | distal)),
+                       ("distal", distal)):
+        freq[name] = freqs[peak(cols)]
+    integral = wsummed[k0]
+    # The time mean leaks into every frequency between bins; the beat is what is left.
+    moving = angles - angles.mean(axis=0)
+    # A flagellum that does not move has no peak to refine.
+    if refine and np.abs(moving).max() > 1e-9:
+        bin_hz = float(freqs[1] - freqs[0])
+        freq["all"], z = _refined_peak(moving, weights, fps, bin_hz, freqs[k0])
+        profile = 2.0 * np.abs(z) / n
+        phase = np.unwrap(np.angle(z))
+        integral = float(profile @ weights)
+        for name, cols in (("proximal", proximal), ("central", ~(proximal | distal)),
+                           ("distal", distal)):
+            freq[name] = _refined_peak(moving[:, cols], _trapz_weights(s[cols]), fps, bin_hz,
+                                       freq[name])[0]
     slope, rsq = _phase_line(phase, s)
     amp_c, phase_c = _legendre(profile), _legendre(phase)
-    static_summed = np.trapezoid(windowed[0], s)
 
     # Single-frequency reconstruction: DC, the band around the peak, its mirror and the low bins.
     keep = np.zeros(L, bool)
@@ -617,17 +660,16 @@ def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float) 
     baseline = float(np.median(band))
 
     out.update({
-        "wave_freq_hz": freqs[k0],
-        "wave_freq_proximal_hz": freqs[peak(proximal)],
-        "wave_freq_central_hz": freqs[peak(~(proximal | distal))],
-        "wave_freq_distal_hz": freqs[peak(distal)],
-        "wave_amp_mean": amp_c[0], "wave_amp_asym": amp_c[1], "wave_amp_para": amp_c[2],
-        "wave_amp_integral": wsummed[k0],
-        "wave_phase_asym": phase_c[1], "wave_phase_para": phase_c[2],
+        "wave_freq_hz": freq["all"],
+        "wave_freq_proximal_hz": freq["proximal"],
+        "wave_freq_central_hz": freq["central"],
+        "wave_freq_distal_hz": freq["distal"],
+        "wave_amp_mean": amp_c[0], "wave_amp_asym": amp_c[1],
+        "wave_amp_integral": integral,
+        "wave_phase_asym": phase_c[1],
         "wave_phase_rsq": rsq,
         "wave_phase_cycles": (phase.max() - phase.min()) / (2 * np.pi),
         "wave_static_mean": summed[0] / flag_len,
-        "wave_freq_dominance": wsummed[k0] / (summed.sum() - static_summed),
         "wave_fit_error": float(np.sqrt(err / ref)) if ref > 0 else np.nan,
         "wave_xy_fit_error": _xy_fit_error(xs, ys, xr, yr, s, t),
         "wave_disp_amp_max": spatial.max(),
@@ -650,10 +692,10 @@ def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float) 
         out["wave_wavelength_px"] = wavelength
         out["wave_wavelength_ratio"] = wavelength / flag_len
         out["wave_direction"] = -float(np.sign(slope))
-        out["wave_speed_px_s"] = out["wave_direction"] * wavelength * freqs[k0]
+        out["wave_speed_px_s"] = out["wave_direction"] * wavelength * freq["all"]
     floor = max(BEAT_F_MIN_HZ, BEAT_MIN_CYCLES / (n / fps))
     out["wave_resolvable_hz"] = floor
-    out["wave_censored"] = float(freqs[k0] < floor)
+    out["wave_censored"] = float(freq["all"] < floor)
     return out
 
 
@@ -691,7 +733,7 @@ def spectral_series(
 
     curves = (frame_curves(px, py, whole_trace=whole_trace) if matlab
               else smoothed_curves(px, py, um_per_px, whole_trace))
-    rows = [analyse_window(curves, int(c), int(c) + m, fps) for c in starts]
+    rows = [analyse_window(curves, int(c), int(c) + m, fps, refine=not matlab) for c in starts]
     out = {c: np.array([r.get(c, np.nan) for r in rows], dtype=float) for c in SERIES_COLUMNS}
 
     # Direction without a spectrum, from the keypoint chords over gaps filled in time.

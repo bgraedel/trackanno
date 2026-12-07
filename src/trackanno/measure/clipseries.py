@@ -10,7 +10,7 @@ import pandas as pd
 from ..config import Config
 from . import instantaneous as inst
 from . import trackseries as ts
-from .clipfeatures import IMMOTILE_PX_PER_SEC, available_groups, group_of
+from .clipfeatures import available_groups, group_of
 
 __all__ = ["Curve", "ClipSeries", "SPECTROGRAM_COLUMNS", "series_source", "same_scale",
            "has_series", "series_columns"]
@@ -19,8 +19,7 @@ __all__ = ["Curve", "ClipSeries", "SPECTROGRAM_COLUMNS", "series_source", "same_
 ABOUT: dict[str, tuple[str, str]] = {
     "area": ("box area", "px²"),
     "aspect": ("box width over height", ""),
-    "speed": ("box centre speed over 0.1 s", "px/s"),
-    "immotile": (f"box centre below {IMMOTILE_PX_PER_SEC:g} px/s", ""),
+    "speed": ("cell speed over 0.1 s: the Head-Base midpoint, or the box centre", "px/s"),
     "present": ("detected", ""),
     "conf": ("detection confidence", ""),
     "kpt_conf": ("keypoint confidence", ""),
@@ -31,11 +30,8 @@ ABOUT: dict[str, tuple[str, str]] = {
     "body_len": ("Head to Base distance", "px"),
     "flagellum_len": ("flagellum length, Base to Tip", "px"),
     "flagellum_complete": ("whole flagellum tracked", ""),
-    "body_speed": ("Head-Base midpoint speed over 0.1 s", "px/s"),
-    "body_immotile": (f"Head-Base midpoint below {IMMOTILE_PX_PER_SEC:g} px/s", ""),
     "body_rotation": ("absolute rate of the Head-Base axis, a cubic over 0.2 s", "rad/s"),
-    "turn": ("absolute change of the box centre's heading over 0.1 s", "rad/s"),
-    "body_turn": ("absolute change of the Head-Base midpoint's heading over 0.1 s", "rad/s"),
+    "body_net_rotation": ("absolute net turn of the Head-Base axis over 1 s", "rad/s"),
     "tip_ang": ("Base-to-Tip direction against the body, unwrapped", "rad"),
     "inst_freq_hz": ("beat frequency per frame", "Hz"),
     "inst_excess": ("ridge power over the median power across frequencies", ""),
@@ -43,7 +39,6 @@ ABOUT: dict[str, tuple[str, str]] = {
     "inst_amp_asym": ("amplitude along s, Legendre 1", "rad"),
     "inst_amp_para": ("amplitude along s, Legendre 2", "rad"),
     "inst_phase_asym": ("phase along s, Legendre 1", "rad"),
-    "inst_phase_para": ("phase along s, Legendre 2", "rad"),
     "inst_phase_slope": ("slope of the phase along s", "rad/px"),
     "inst_wavelength_px": ("wavelength", "px"),
     "inst_direction": ("wave direction, +1 base to tip", ""),
@@ -60,8 +55,7 @@ _SOURCES: dict[str, tuple[str, bool]] = {
     **{ts._FEATURE_NAMES.get((col, name), col + ts._REDUCERS[name][0]): (col, name in _SAME_SCALE)
        for col, reducers in ts.SERIES_SPEC.items() for name in reducers},
     "body_rotation_speed": ("body_rotation", True),
-    **{f"{p}turn_{k}": (f"{p}turn", k != "std")
-       for p in ("", "body_") for k in ("abs_mean", "abs_p90", "std")},
+    "body_net_rotation_speed": ("body_net_rotation", True),
     "tip_angle_std": ("tip_ang", False),
     **{c: (c, True) for c in inst.SERIES_COLUMNS},
     "inst_freq_sd_hz": ("inst_freq_hz", False),
@@ -70,7 +64,7 @@ _SOURCES: dict[str, tuple[str, bool]] = {
     "inst_uncertain": ("inst_excess", False),
 }
 # Series plotted as absolute values: their clip columns summarise the absolute rate.
-_ABSOLUTE = ("body_rotation", "turn", "body_turn")
+_ABSOLUTE = ("body_rotation", "body_net_rotation")
 
 
 def series_source(column: str) -> str | None:

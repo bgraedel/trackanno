@@ -49,11 +49,13 @@ PAIRS = {
     "wave_bad_window": ("badFileFlag", None, False),
 }
 FLAGS = {"wave_bad_window"}
+# The outputs trackanno still writes.
+COMPARED = [c for c in PAIRS if c in ws.SERIES_COLUMNS]
 # Per-frame column -> the pipeline output it estimates; read over the snippet.
 PER_FRAME = {
     "inst_freq_hz": "wave_freq_hz", "inst_amp_mean": "wave_amp_mean",
     "inst_amp_asym": "wave_amp_asym", "inst_amp_para": "wave_amp_para",
-    "inst_phase_asym": "wave_phase_asym", "inst_phase_para": "wave_phase_para",
+    "inst_phase_asym": "wave_phase_asym",
 }
 PER_FRAME_TOL = 0.10
 # MATLAB input -> the keypoints trackanno reads for it
@@ -95,7 +97,7 @@ def collect(cells: Path) -> pd.DataFrame:
             got = ws.spectral_series(px[lo:lo + SNIPPET], py[lo:lo + SNIPPET], fps,
                                      window=SNIPPET, hop=SNIPPET, matlab=True).iloc[0]
             want = matlab_values(folder, scale)
-            for col in PAIRS:
+            for col in COMPARED:
                 rows.append({"seed": cell.seed, "start": lo, "mode": cell.mode,
                              "segments_per_wavelength": cell.segments_per_wavelength,
                              "matlab_input": kind, "column": col,
@@ -110,12 +112,10 @@ def collect(cells: Path) -> pd.DataFrame:
 
 
 def unit(col: str, d: pd.DataFrame) -> np.ndarray:
-    """What 1% is taken of: the amplitude for its shape coefficients, pi for the phase curvature."""
+    """What 1% is taken of: the amplitude for its shape coefficients."""
     col = PER_FRAME.get(col, col)
     if col in ("wave_amp_asym", "wave_amp_para"):
         return d["amp"].abs().to_numpy(float)
-    if col == "wave_phase_para":
-        return np.full(len(d), np.pi)
     return d["matlab"].abs().to_numpy(float)
 
 
@@ -143,7 +143,7 @@ def figure(df: pd.DataFrame, kinds, out: Path, cols=None, tol: float = 0.01) -> 
     colors = ("#2a78d6", "#eb6834")
     plt.rcParams.update({"font.size": 7, "axes.edgecolor": muted, "xtick.color": muted,
                          "ytick.color": muted, "axes.linewidth": 0.6})
-    cols = list(PAIRS) if cols is None else list(cols)
+    cols = list(COMPARED) if cols is None else list(cols)
     n_cols = min(5, len(cols))
     n_rows = int(np.ceil(len(cols) / n_cols))
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(2.3 * n_cols, 2.35 * n_rows),
@@ -211,7 +211,7 @@ def summary(df: pd.DataFrame) -> str:
         n = stats(df, kinds[0][0], "wave_freq_hz")["n"]
         lines += [f"## {name} ({n} resolvable beating snippets)", "",
                   f"| column | {kinds[0][1]} | {kinds[1][1]} |", "|---|---|---|"]
-        for col in PAIRS:
+        for col in COMPARED:
             cells = []
             for kind, _label in kinds:
                 s = stats(df, kind, col)
@@ -232,8 +232,7 @@ def summary(df: pd.DataFrame) -> str:
             lines.append(f"| {col} | {output} | {cells[0]} | {cells[1]} |")
         lines.append("")
     lines.append("Within: of MATLAB's value; of its wave_amp_mean for the amplitude shape "
-                 "coefficients; of pi for the phase curvature. Median: the signed difference in "
-                 "those units.")
+                 "coefficients. Median: the signed difference in those units.")
     return "\n".join(lines) + "\n"
 
 

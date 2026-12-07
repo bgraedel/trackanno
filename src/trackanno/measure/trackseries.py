@@ -1,9 +1,10 @@
 """Per-frame series for one track (:func:`build_series`) and its reduction over any window.
 
-Speed and turning compare means over ``KINEMATIC_LAG_S``, and rotation is the slope of a cubic
-fitted over one lag either side, since per frame keypoint jitter swamps them. They are centred on
-each frame and computed over the whole track, so a window's value reads one lag either side of
-it (1.5 for turning); the other features read only the window's frames.
+Speed compares means over ``KINEMATIC_LAG_S``, rotation is the slope of a cubic fitted over one
+lag either side and net rotation that of a line over ``NET_ROTATION_HALF_S`` either side, since
+per frame keypoint jitter swamps them. They are centred on each frame and computed over the
+whole track, so a window's value reads that far either side of it; the other features read only
+the window's frames.
 ``wave_*`` are added by clipfeatures.
 """
 
@@ -15,7 +16,6 @@ import numpy as np
 import pandas as pd
 
 from .clipfeatures import (
-    IMMOTILE_PX_PER_SEC,
     KINEMATIC_LAG_S,
     LOCALISATION_NOISE_PX,
     _on_grid,
@@ -25,7 +25,7 @@ from ..config import Config
 from .wavespectra import SMOOTHING_UM, segment_arcs, smoothed_curves
 
 __all__ = [
-    "build_series", "aggregate_window", "feature_names", "kinematic_lag",
+    "build_series", "aggregate_window", "feature_names", "kinematic_lag", "reach_of",
     "SERIES_SPEC", "SERIES_COLUMNS", "WINDOW_FUNCTIONALS",
 ]
 
@@ -42,10 +42,10 @@ SERIES_SPEC: dict[str, tuple[str, ...]] = {
     "box_h": (),
     "area": ("mean", "std"),
     "aspect": ("mean", "std"),
-    # -- trajectory ---------------------------------------------------------- #
-    "speed": ("mean", "median", "p90", "std", "max"),
-    "immotile": ("frac",),
-    "turn": (),                     # change of the box centre's heading, rad/s
+    # -- trajectory of the Head-Base midpoint, or of the box centre without keypoints -- #
+    "anchor_x": (),
+    "anchor_y": (),
+    "speed": ("mean", "median", "p90"),
     # -- quality ------------------------------------------------------------- #
     "present": ("frac",),
     "conf": ("mean", "std"),
@@ -57,18 +57,13 @@ SERIES_SPEC: dict[str, tuple[str, ...]] = {
     "shape_pc2": ("mean",),
     "shape_elong": ("mean",),
     # -- pose lengths -------------------------------------------------------- #
-    "body_len": ("mean", "std"),
-    "flagellum_len": ("mean", "std"),
+    "body_len": ("mean",),
+    "flagellum_len": ("mean",),
     "flagellum_complete": ("frac",),
-    # -- cell body, not the box ---------------------------------------------- #
-    "anchor_x": (),                 # Head-Base midpoint
-    "anchor_y": (),
-    "body_speed": ("mean", "median", "p90"),
-    "body_immotile": ("frac",),
-    "body_turn": (),                # change of the midpoint's heading, rad/s
     # -- orientation --------------------------------------------------------- #
     "body_axis_ang": (),            # Base -> Head, in the lab
     "body_rotation": (),            # rate of the Base -> Head axis, rad/s
+    "body_net_rotation": (),        # the same over NET_ROTATION_HALF_S either side
     "tip_ang": (),                  # Base -> Tip, relative to Head -> Base
 }
 
@@ -77,11 +72,7 @@ SERIES_COLUMNS: tuple[str, ...] = tuple(SERIES_SPEC)
 # Functionals of the whole window; NaN when not computable.
 WINDOW_FUNCTIONALS: tuple[str, ...] = (
     "path_length", "net_displacement", "straightness", "radius_gyration",
-    "turn_abs_mean", "turn_std", "turn_abs_p90", "turn_n_valid",
-    "flagellum_len_cv",
-    "body_path_length", "body_net_displacement", "body_straightness", "body_radius_gyration",
-    "body_turn_abs_mean", "body_turn_std", "body_turn_abs_p90", "body_turn_n_valid",
-    "body_displacement_per_len", "body_rotation_speed",
+    "body_displacement_per_len", "body_rotation_speed", "body_net_rotation_speed",
     "tip_angle_std",
 )
 
@@ -118,6 +109,21 @@ def kinematic_lag(fps: float) -> int:
     return max(1, int(round(KINEMATIC_LAG_S * float(fps))))
 
 
+# Half-width of the net rotation's line (s): the turn over 1 s, without the rocking with the beat.
+NET_ROTATION_HALF_S = 0.5
+
+
+def _frames(seconds: float, fps: float) -> int:
+    return max(1, round(seconds * float(fps)))
+
+
+def reach_of(column: str, fps: float) -> int:
+    """Frames past either end of a window that its ``column`` reads at most."""
+    if column == "body_net_rotation_speed":
+        return _frames(NET_ROTATION_HALF_S, fps)
+    return kinematic_lag(fps)
+
+
 def _lagged_change(values: np.ndarray, lag: int) -> np.ndarray:
     """Change per frame from the mean over frames ``[i-lag, i)`` to that over ``[i, i+lag)``.
 
@@ -147,13 +153,12 @@ def _lagged_change(values: np.ndarray, lag: int) -> np.ndarray:
     return out
 
 
-def axis_rate(angle: np.ndarray, half: int) -> np.ndarray:
-    """Rate of an angle in rad per frame: the slope at each frame of a cubic fitted to the angle,
-    unwrapped over its finite samples, on the ``2*half + 1`` frames centred there.
+def axis_rate(angle: np.ndarray, half: int, order: int = 3) -> np.ndarray:
+    """Rate of an angle in rad per frame: the slope at each frame of a polynomial (a cubic by
+    default) fitted to the angle, unwrapped over its finite samples, on the ``2*half + 1`` frames
+    centred there.
 
-    The fit uses the frames it has; NaN where either side has under half its frames. A cubic keeps
-    turning up to about 5 Hz at a 0.1 s half-width and drops what is faster: keypoint jitter, and
-    the body's wobble with a fast beat.
+    The fit uses the frames it has; NaN where either side has under half its frames.
     """
     angle = np.asarray(angle, dtype=float)
     n = angle.size
@@ -164,7 +169,7 @@ def axis_rate(angle: np.ndarray, half: int) -> np.ndarray:
         return out
     ang = np.full(n, np.nan)
     ang[idx] = np.unwrap(angle[idx])
-    order = min(3, 2 * half)
+    order = min(int(order), 2 * half)
     offsets = np.arange(-half, half + 1, dtype=float)
     windows = np.lib.stride_tricks.sliding_window_view(ang, width)
     ok = np.isfinite(windows)
@@ -189,21 +194,6 @@ def axis_rate(angle: np.ndarray, half: int) -> np.ndarray:
 def _wrap(angle: np.ndarray) -> np.ndarray:
     """Angles folded into [-pi, pi)."""
     return (angle + np.pi) % (2 * np.pi) - np.pi
-
-
-def _turn_rate(x: np.ndarray, y: np.ndarray, lag: int) -> np.ndarray:
-    """Signed change of heading per frame from one lag to the next, in rad.
-
-    A heading is the :func:`_lagged_change` of the position where the move clears the noise; the
-    turn on frame i is from the heading half a lag before it to that half a lag after.
-    """
-    v = _lagged_change(np.column_stack([x, y]), lag)
-    moved = np.hypot(v[:, 0], v[:, 1]) * lag > 3.0 * LOCALISATION_NOISE_PX
-    heading = np.where(moved, np.arctan2(v[:, 1], v[:, 0]), np.nan)
-    out = np.full(heading.shape, np.nan)
-    turn = _wrap(heading[lag:] - heading[:-lag]) / lag
-    out[lag // 2:lag // 2 + turn.size] = turn
-    return out
 
 
 def _centerline_length(px: np.ndarray, py: np.ndarray, um_per_px: float) -> np.ndarray:
@@ -267,12 +257,7 @@ def build_series(
         cols["box_h"] > 1e-6, cols["box_w"] / np.maximum(cols["box_h"], 1e-6), np.nan
     )
 
-    cols["speed"] = _lagged_speed(cols["cx"], cols["cy"], lag) / dt
-    finite_speed = np.isfinite(cols["speed"])
-    cols["immotile"] = np.where(
-        finite_speed, (cols["speed"] < IMMOTILE_PX_PER_SEC).astype(float), np.nan
-    )
-    cols["turn"] = _turn_rate(cols["cx"], cols["cy"], lag) / dt
+    _motion(cols, cols["cx"], cols["cy"], lag, dt)
 
     # Presence means a row exists, whatever its values.
     present = np.zeros(n_frames)
@@ -285,8 +270,7 @@ def build_series(
     if not has_pose:
         for name in ("kpt_conf", "kpt_conf_n", "shape_extent", "shape_pc1", "shape_pc2",
                      "shape_elong", "body_len", "flagellum_len", "flagellum_complete",
-                     "anchor_x", "anchor_y", "body_speed", "body_immotile", "body_turn",
-                     "body_axis_ang", "body_rotation", "tip_ang"):
+                     "body_axis_ang", "body_rotation", "body_net_rotation", "tip_ang"):
             cols[name] = nan.copy()
         return _frame(cols, f_start, n_frames, fps, has_pose=False)
 
@@ -339,23 +323,26 @@ def build_series(
         cols["flagellum_len"] = np.where(complete, length, np.nan)
         cols["flagellum_complete"] = complete.astype(float)
 
-        # -- translocation of the Head-Base midpoint, NaN unless both are seen -- #
-        cols["anchor_x"] = (px[:, 0] + px[:, 1]) / 2
-        cols["anchor_y"] = (py[:, 0] + py[:, 1]) / 2
-        cols["body_speed"] = _lagged_speed(cols["anchor_x"], cols["anchor_y"], lag) / dt
-        # The box sways with a beating flagellum; the body says whether the cell moves.
-        cols["body_immotile"] = np.where(
-            np.isfinite(cols["body_speed"]),
-            (cols["body_speed"] < IMMOTILE_PX_PER_SEC).astype(float), np.nan)
-        cols["body_turn"] = _turn_rate(cols["anchor_x"], cols["anchor_y"], lag) / dt
+        # The box sways with a beating flagellum, so a cell with keypoints moves with its
+        # Head-Base midpoint, NaN unless both are seen.
+        _motion(cols, (px[:, 0] + px[:, 1]) / 2, (py[:, 0] + py[:, 1]) / 2, lag, dt)
 
         cols["body_axis_ang"] = np.arctan2(py[:, 0] - py[:, 1], px[:, 0] - px[:, 1])
         cols["body_rotation"] = axis_rate(cols["body_axis_ang"], lag) / dt
+        cols["body_net_rotation"] = axis_rate(
+            cols["body_axis_ang"], _frames(NET_ROTATION_HALF_S, fps), order=1) / dt
         # The flagellum against the body, so the cell's own rotation cancels.
         tip_lab = np.arctan2(py[:, -1] - py[:, 1], px[:, -1] - px[:, 1])
         cols["tip_ang"] = _wrap(tip_lab - cols["body_axis_ang"] - np.pi)
 
     return _frame(cols, f_start, n_frames, fps, has_pose=True)
+
+
+def _motion(cols: dict[str, np.ndarray], x: np.ndarray, y: np.ndarray, lag: int,
+            dt: float) -> None:
+    """The trajectory series of one point: its position and speed."""
+    cols["anchor_x"], cols["anchor_y"] = x, y
+    cols["speed"] = _lagged_speed(x, y, lag) / dt
 
 
 def _lagged_speed(x: np.ndarray, y: np.ndarray, lag: int) -> np.ndarray:
@@ -444,66 +431,53 @@ def _reduce(win: dict[str, np.ndarray], out: dict[str, float]) -> None:
 
 
 def _path(x: np.ndarray, y: np.ndarray, speed: np.ndarray, dt: float, lag: int,
-          out: dict[str, float], prefix: str) -> bool:
+          out: dict[str, float]) -> bool:
     """Net displacement, path length and straightness; False with under two positions."""
     present = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
     if present.size < 2:
         return False
     first, last = present[0], present[-1]
     net = float(np.hypot(x[last] - x[first], y[last] - y[first]))
-    out[prefix + "net_displacement"] = _safe(net)
+    out["net_displacement"] = _safe(net)
     speed = speed[np.isfinite(speed)]
     if speed.size:
         # Lagged speed over the span seen: summed frame steps would add up the jitter.
         path = float(speed.mean()) * float(last - first) * dt
-        out[prefix + "path_length"] = _safe(path)
+        out["path_length"] = _safe(path)
         # Needs the motion a heading needs: a mean move per lag clear of the noise.
         if float(speed.mean()) * lag * dt > 3.0 * LOCALISATION_NOISE_PX:
-            out[prefix + "straightness"] = _safe(min(net / path, 1.0))
+            out["straightness"] = _safe(min(net / path, 1.0))
     return True
 
 
-def _turning(x: np.ndarray, y: np.ndarray, turn: np.ndarray,
-             out: dict[str, float], prefix: str) -> None:
-    """Spread of a position over the window, and its turn rate (rad/s) on the window's frames."""
-    out[prefix + "radius_gyration"] = _safe(
+def _gyration(x: np.ndarray, y: np.ndarray, out: dict[str, float]) -> None:
+    """Spread of a position over the window."""
+    out["radius_gyration"] = _safe(
         np.sqrt(np.nanmean((x - np.nanmean(x)) ** 2 + (y - np.nanmean(y)) ** 2))
     )
-    turn = turn[np.isfinite(turn)]
-    if turn.size >= 2:
-        out[prefix + "turn_abs_mean"] = _safe(np.abs(turn).mean())
-        out[prefix + "turn_std"] = _safe(turn.std())
-        out[prefix + "turn_abs_p90"] = _safe(np.percentile(np.abs(turn), 90))
-    out[prefix + "turn_n_valid"] = float(turn.size)
 
 
 def _trajectory(win: dict[str, np.ndarray], out: dict[str, float], dt: float, lag: int) -> None:
-    """Path, spread and turning of the box centroid over this window."""
-    if _path(win["cx"], win["cy"], win["speed"], dt, lag, out, ""):
-        _turning(win["cx"], win["cy"], win["turn"], out, "")
+    """Path and spread of the trajectory point over this window."""
+    if _path(win["anchor_x"], win["anchor_y"], win["speed"], dt, lag, out):
+        _gyration(win["anchor_x"], win["anchor_y"], out)
 
 
 def _pose(win: dict[str, np.ndarray], out: dict[str, float], dt: float, lag: int) -> None:
     """Window functionals that need the keypoints."""
-    mean_arc = out.get("flagellum_len_mean", np.nan)
-    out["flagellum_len_cv"] = _safe(
-        out.get("flagellum_len_std", np.nan) / mean_arc
-        if np.isfinite(mean_arc) and mean_arc > 1e-6 else np.nan
+    net = out.get("net_displacement", np.nan)
+    body_len = out.get("body_len_mean", np.nan)
+    out["body_displacement_per_len"] = _safe(
+        net / body_len if np.isfinite(body_len) and body_len > 1e-6 else np.nan
     )
 
-    if _path(win["anchor_x"], win["anchor_y"], win["body_speed"], dt, lag, out, "body_"):
-        _turning(win["anchor_x"], win["anchor_y"], win["body_turn"], out, "body_")
-        net = out["body_net_displacement"]
-        body_len = out.get("body_len_mean", np.nan)
-        out["body_displacement_per_len"] = _safe(
-            net / body_len if np.isfinite(body_len) and body_len > 1e-6 else np.nan
-        )
-
-    # Rotation over the lag as for speed, from the series over the whole track.
-    rate = win["body_rotation"]
-    rate = rate[np.isfinite(rate)]
-    if rate.size:
-        out["body_rotation_speed"] = _safe(np.abs(rate).mean())
+    # Rotation from the series over the whole track.
+    for series, name in (("body_rotation", "body_rotation_speed"),
+                         ("body_net_rotation", "body_net_rotation_speed")):
+        rate = win[series]
+        rate = rate[np.isfinite(rate)]
+        if rate.size:
+            out[name] = _safe(np.abs(rate).mean())
 
     # The swing of Base -> Tip against the body; its rate is the beat's, in the wave columns.
     tip = win["tip_ang"]

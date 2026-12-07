@@ -16,17 +16,14 @@ import pandas as pd
 import pytest
 from fixtures import make_project
 from trackanno.config import load_config
-from trackanno.measure.clipfeatures import IMMOTILE_PX_PER_SEC
 from trackanno.measure.trackseries import (
     SERIES_COLUMNS, SERIES_SPEC, WINDOW_FUNCTIONALS, aggregate_window, build_series,
-    feature_names, kinematic_lag,
+    feature_names, kinematic_lag, reach_of,
 )
 
 TOL = 1e-9
 FPS, DT = 100.0, 0.01
 LAG = kinematic_lag(FPS)                 # 10 frames
-# A rate on frame f reads [f - LAG, f + LAG); a turn reads [f - BEFORE, f + AFTER).
-BEFORE, AFTER = LAG + LAG // 2, 2 * LAG - LAG // 2
 
 # Spectral estimators are out of scope for the series.
 SPECTRAL = ("beat_", "wave_")
@@ -275,10 +272,9 @@ def test_a_gap_does_not_become_a_step(cfg) -> None:
     drop = (30, 31, 32, 57, 80, 81, 82, 83, 84, 85, 86)
     track = straight_track(n, cfg.n_keypoints, V)
     series = build_series(track[~track["frame"].isin(drop)], cfg, FPS, 0, n)
-    speed, body = series["speed"].to_numpy(), series["body_speed"].to_numpy()
+    speed = series["speed"].to_numpy()
     finite = np.isfinite(speed)
     assert np.allclose(speed[finite], V / DT, rtol=1e-6), speed[finite]
-    assert np.allclose(body[finite], V / DT, rtol=1e-6)
     # A lag that lost more than half its frames gives no speed.
     assert np.isnan(speed[77]) and np.isnan(speed[87]), "frames 77-86 keep 3 of 10"
     assert finite[LAG:n - LAG + 1].sum() > 0.8 * (n - 2 * LAG + 1)
@@ -295,10 +291,12 @@ def test_the_body_midpoint_needs_both_ends(cfg) -> None:
 def test_a_detect_project_has_nan_pose_columns(detect_cfg) -> None:
     series = build_series(synthetic_track(60, 0), detect_cfg, FPS, 0, 60)
     pose_cols = ["kpt_conf", "shape_extent", "shape_pc1", "shape_pc2", "shape_elong",
-                 "body_len", "flagellum_len", "flagellum_complete", "anchor_x", "anchor_y",
-                 "body_speed", "body_axis_ang", "tip_ang"]
+                 "body_len", "flagellum_len", "flagellum_complete", "body_axis_ang", "tip_ang"]
     assert bool(series[pose_cols].isna().all().all())
     assert bool(np.isfinite(series["cx"]).all() and np.isfinite(series["area"]).all())
+    # Without keypoints the cell moves with its box.
+    assert np.array_equal(series["anchor_x"], series["cx"])
+    assert np.array_equal(series["anchor_y"], series["cy"])
 
     got = aggregate_window(series, 0, 60, FPS, detect_cfg)
     assert np.isnan(got["flagellum_complete_frac"]), "NaN, not 0.0"
@@ -310,7 +308,7 @@ def test_a_detect_project_gets_exact_box_features(detect_cfg) -> None:
     plain = build_series(straight_track(n, 0, v, half_w, half_h), detect_cfg, FPS, 0, n)
     got = aggregate_window(plain, 0, n, FPS, detect_cfg)
     assert_close(got, {
-        "speed_mean": v * 100.0, "speed_std": 0.0, "path_length": (n - 1) * v,
+        "speed_mean": v * 100.0, "path_length": (n - 1) * v,
         "net_displacement": (n - 1) * v, "straightness": 1.0,
         "area_mean": (2 * half_w) * (2 * half_h), "aspect_mean": half_w / half_h,
     })
@@ -332,7 +330,6 @@ def test_a_straight_line_has_one_constant_speed(straight) -> None:
     speed = V / DT
     assert_close(straight, {
         "speed_mean": speed, "speed_median": speed, "speed_p90": speed,
-        "speed_max": speed, "speed_std": 0.0, "immotile_frac": 0.0,
     })
 
 
@@ -341,14 +338,6 @@ def test_a_straight_line_has_closed_form_path_features(straight) -> None:
     assert_close(straight, {
         "path_length": (N - 1) * V, "net_displacement": (N - 1) * V, "straightness": 1.0,
         "radius_gyration": V * np.sqrt((N * N - 1) / 12.0),
-    })
-
-
-def test_a_straight_line_does_not_turn(straight) -> None:
-    assert_close(straight, {
-        "turn_abs_mean": 0.0, "turn_std": 0.0, "turn_abs_p90": 0.0,
-        # A heading needs two lags of frames and a turn one more.
-        "turn_n_valid": float(N - 3 * LAG + 1),
     })
 
 
@@ -364,12 +353,8 @@ def test_a_rigid_pose_has_exact_lengths_and_motion(cfg, straight) -> None:
     arc = SEG * (cfg.n_keypoints - 2)
     speed = V / DT
     assert_close(straight, {
-        "body_len_mean": HEAD, "body_len_std": 0.0, "flagellum_len_mean": arc,
-        "flagellum_len_std": 0.0, "flagellum_len_cv": 0.0, "flagellum_complete_frac": 1.0,
-        # The Head-Base midpoint travels with the box.
-        "body_speed_mean": speed, "body_path_length": (N - 1) * V,
-        "body_net_displacement": (N - 1) * V, "body_straightness": 1.0,
-        "body_displacement_per_len": (N - 1) * V / HEAD,
+        "body_len_mean": HEAD, "flagellum_len_mean": arc, "flagellum_complete_frac": 1.0,
+        "speed_mean": speed, "body_displacement_per_len": (N - 1) * V / HEAD,
         "body_rotation_speed": 0.0, "tip_angle_std": 0.0,
     })
 
@@ -389,13 +374,6 @@ def circle(cfg):
     return build_series(circular_track(N, cfg.n_keypoints, RADIUS, W), cfg, FPS, 0, N)
 
 
-def test_a_circle_has_a_constant_turn_rate(cfg, circle) -> None:
-    got = aggregate_window(circle, 0, N, FPS, cfg)
-    assert close(got["turn_abs_mean"], W / DT, 1e-3), got["turn_abs_mean"]
-    assert close(got["turn_abs_p90"], W / DT, 1e-2)
-    assert close(got["turn_std"], 0.0, 1e-2)
-
-
 def test_a_circle_has_closed_form_speed_and_path(cfg, circle) -> None:
     got = aggregate_window(circle, 0, N, FPS, cfg)
     # Means of LAG points on a circle sit on a circle shrunk by `shrink`; speed is its chord.
@@ -407,33 +385,24 @@ def test_a_circle_has_closed_form_speed_and_path(cfg, circle) -> None:
     assert close(got["net_displacement"], 2.0 * RADIUS * np.sin(W * (N - 1) / 2.0), 1e-4)
 
 
-def test_the_turn_rate_does_not_move_with_the_window_length(cfg, circle) -> None:
-    rates = [aggregate_window(circle, 0, length, FPS, cfg)["turn_abs_mean"]
-             for length in (3 * LAG + 1, 40, 50, 60)]
-    assert max(abs(r - W / DT) for r in rates) < 1e-2, rates
+RATES = ("speed_mean", "speed_p90", "body_rotation_speed", "path_length", "straightness")
 
 
-RATES = ("speed_mean", "immotile_frac", "body_speed_mean", "body_rotation_speed",
-         "path_length", "straightness", "body_path_length")
-
-
-def test_rates_need_a_lag_of_track_either_side(cfg, circle) -> None:
-    for lo, hi in ((0, LAG), (N - LAG + 1, N)):
-        edge = aggregate_window(circle, lo, hi, FPS, cfg)
-        assert all(np.isnan(edge[k]) for k in RATES), (lo, {k: edge[k] for k in RATES})
-        assert np.isfinite(edge["net_displacement"]) and np.isfinite(edge["radius_gyration"])
-    # A speed reads [f - LAG, f + LAG), the rotation's cubic [f - LAG, f + LAG].
-    for lo, hi in ((0, LAG + 1), (N - LAG - 1, N)):
-        one = aggregate_window(circle, lo, hi, FPS, cfg)
-        assert all(np.isfinite(one[k]) for k in RATES), (lo, {k: one[k] for k in RATES})
-        assert np.isnan(one["turn_abs_mean"]), "a turn reads half a lag further"
+def test_rates_need_their_reach_of_track_either_side(cfg, circle) -> None:
+    # A speed reads [f - LAG, f + LAG), the rotation's cubic [f - r, f + r].
+    for k in RATES:
+        r = reach_of(k, FPS)
+        for lo, hi in ((0, r), (N - r + 1, N)):
+            edge = aggregate_window(circle, lo, hi, FPS, cfg)
+            assert np.isnan(edge[k]), (k, lo, edge[k])
+            assert np.isfinite(edge["net_displacement"]) and np.isfinite(edge["radius_gyration"])
+        for lo, hi in ((0, r + 1), (N - r - 1, N)):
+            assert np.isfinite(aggregate_window(circle, lo, hi, FPS, cfg)[k]), (k, lo)
 
 
 def test_a_short_window_reads_the_track_around_it(cfg, circle) -> None:
-    short = aggregate_window(circle, 40, 45, FPS, cfg)
+    short = aggregate_window(circle, 28, 33, FPS, cfg)
     assert all(np.isfinite(short[k]) for k in RATES), {k: short[k] for k in RATES}
-    assert close(short["turn_abs_mean"], W / DT, 1e-2)
-    assert short["turn_n_valid"] == 5.0
 
 
 def test_closed_forms_hold_at_every_window_length_and_offset(cfg) -> None:
@@ -451,14 +420,11 @@ def test_closed_forms_hold_at_every_window_length_and_offset(cfg) -> None:
             }
             last = start + length - 1
             rated = min(last, total - LAG) - max(start, LAG) + 1
-            turned = min(last, total - AFTER) - max(start, BEFORE) + 1
             if rated > 0:
-                expected.update({"speed_mean": V / DT, "speed_std": 0.0,
+                expected.update({"speed_mean": V / DT,
                                   "path_length": (length - 1) * V, "straightness": 1.0})
             else:
                 assert np.isnan(got["speed_mean"]) and np.isnan(got["path_length"])
-            if turned >= 2:
-                expected["turn_abs_mean"] = 0.0
             for key, want in expected.items():
                 deviation = abs(float(got[key]) - want)
                 deviation = deviation if np.isfinite(deviation) else np.inf
@@ -570,16 +536,12 @@ def per_window(values: np.ndarray, fn) -> np.ndarray:
     return np.array([fn(values[a:a + GT_WINDOW]) for a in range(0, GT_FRAMES, GT_WINDOW)])
 
 
-# Per-frame steps read 122, 128 and 140 px/s of box speed here (34, 44 and 67 px/s at the
-# body), and immotile_frac 0.15 on the still cell; without the yaw, 54 px/s and 0.49.
+# Per-frame steps read 34, 44 and 67 px/s here.
 @pytest.mark.parametrize("v", [0.0, 30.0, 60.0])
 def test_the_speeds_recover_the_swimming_speed(cfg, v) -> None:
     got = clips(cfg, swimmer(v=v, yaw=0.05, amp=0.6)[0])
-    assert abs(got["body_speed_mean"].mean() - v) < 1.5, got["body_speed_mean"].tolist()
-    assert np.abs(got["body_speed_median"] - v).max() < 3.0
-    # The box centre is fixed on the cell only while it does not turn.
-    assert abs(got["speed_mean"].mean() - v) < 3.0, got["speed_mean"].tolist()
-    assert (got["immotile_frac"] == float(v < IMMOTILE_PX_PER_SEC)).all()
+    assert abs(got["speed_mean"].mean() - v) < 1.5, got["speed_mean"].tolist()
+    assert np.abs(got["speed_median"] - v).max() < 3.0
 
 
 # Per-frame steps read 4.3 and 4.4 rad/s here, and 1.3 on a still cell without the yaw. A plain
@@ -593,12 +555,28 @@ def test_the_body_rotation_recovers_the_turning_rate(cfg, omega) -> None:
     assert np.abs(rotation - omega).max() < 0.08
 
 
+@pytest.mark.parametrize("omega", [0.2, 1.0])
+def test_the_net_rotation_recovers_the_turning_rate(cfg, omega) -> None:
+    net = clips(cfg, swimmer(v=50.0, omega=omega, yaw=0.05, amp=0.6)[0])["body_net_rotation_speed"]
+    assert int(np.isfinite(net).sum()) == len(net) - 2, "the first and last 0.5 s have none"
+    assert float(np.nanmax(np.abs(net - omega))) < 0.01, net.tolist()
+
+
 def test_the_body_rotation_floor(cfg) -> None:
     # Noise gives 0.07 rad/s. The cubic keeps 4% of the 0.05 rad yaw at 23 Hz (4.6 rad/s), 0.17
     # with the noise 0.18; a wobble on powa7 is about 0.02 rad.
     got = clips(cfg, swimmer(v=50.0, yaw=0.05, amp=0.6)[0])
     assert got["body_rotation_speed"].mean() < 0.2, got["body_rotation_speed"].tolist()
     assert clips(cfg, swimmer(v=50.0)[0])["body_rotation_speed"].mean() < 0.08
+    net = clips(cfg, swimmer(v=50.0, yaw=0.05, amp=0.6)[0])["body_net_rotation_speed"]
+    assert float(np.nanmean(net)) < 0.03, net.tolist()
+
+
+def test_the_rotation_reads_the_rocking_and_the_net_rotation_does_not(cfg) -> None:
+    # 0.15 rad at 4 Hz, as a slow beat rocks the body: a mean rate of 2.4 rad/s.
+    got = clips(cfg, swimmer(v=50.0, yaw=0.15, beat_hz=4.0, amp=0.6)[0])
+    assert got["body_rotation_speed"].mean() > 2.0, got["body_rotation_speed"].tolist()
+    assert float(np.nanmean(got["body_net_rotation_speed"])) < 0.06
 
 
 def test_a_noise_free_turning_cell_has_the_closed_form_rates(cfg) -> None:
@@ -607,86 +585,50 @@ def test_a_noise_free_turning_cell_has_the_closed_form_rates(cfg) -> None:
     # Means over a lag sit on a circle shrunk by sin(x) / (LAG sin(x / LAG)).
     x = omega * LAG * DT / 2
     speed = v * np.sin(x) / (LAG * np.sin(x / LAG)) * np.sin(x) / x
-    assert np.allclose(got["body_speed_mean"], speed, rtol=1e-9)
+    assert np.allclose(got["speed_mean"], speed, rtol=1e-9)
     assert np.allclose(got["body_rotation_speed"], omega, rtol=1e-9)
     assert np.allclose(got["tip_angle_std"], 0.0, atol=1e-9), "the flagellum turns with the body"
 
 
-# Summed frame steps read 66 px of box path (28 at the body) against 24.5 here, straightness
-# 0.37 (0.86), and 60 px (17) on a still cell.
+# Summed frame steps read 28 px of path against 24.5 here, straightness 0.86, and 17 px on a
+# still cell.
 def test_path_features_match_a_straight_swim(cfg) -> None:
     v = 50.0
     got = clips(cfg, swimmer(v=v, yaw=0.05, amp=0.6)[0])
-    for prefix in ("", "body_"):
-        assert np.abs(got[prefix + "path_length"] - v * GT_SPAN).max() < 1.0
-        # Raw end points: 0.3 px noise, and the box centre sways 1.5 px with the yaw.
-        assert np.abs(got[prefix + "net_displacement"] - v * GT_SPAN).max() < 1.5
-        assert got[prefix + "straightness"].min() > 0.95, got[prefix + "straightness"].tolist()
+    assert np.abs(got["path_length"] - v * GT_SPAN).max() < 1.0
+    # Raw end points: 0.3 px noise.
+    assert np.abs(got["net_displacement"] - v * GT_SPAN).max() < 1.5
+    assert got["straightness"].min() > 0.95, got["straightness"].tolist()
 
 
 def test_path_features_match_a_circle(cfg) -> None:
     v, omega = 50.0, 2.0
     got = clips(cfg, swimmer(v=v, omega=omega, yaw=0.05)[0])
     arc, chord = v * GT_SPAN, 2 * v / omega * np.sin(omega * GT_SPAN / 2)
-    assert np.abs(got["body_path_length"] / arc - 1).max() < 0.03
-    assert np.abs(got["body_net_displacement"] - chord).max() < 1.5
-    assert np.abs(got["body_straightness"] - chord / arc).max() < 0.05
-
-    # A rigid cell's box centre circles at another radius; compare with its noise-free path.
-    track, truth = swimmer(v=v, omega=omega)
-    got = clips(cfg, track)
-    path = per_window(truth["box"], lambda b: np.abs(np.diff(b)).sum())
-    net = per_window(truth["box"], lambda b: abs(b[-1] - b[0]))
-    assert np.abs(got["path_length"] / path - 1).max() < 0.03, (got["path_length"].tolist(), path)
-    assert np.abs(got["net_displacement"] - net).max() < 1.5
-    assert np.abs(got["straightness"] - net / path).max() < 0.05
+    assert np.abs(got["path_length"] / arc - 1).max() < 0.03
+    assert np.abs(got["net_displacement"] - chord).max() < 1.5
+    assert np.abs(got["straightness"] - chord / arc).max() < 0.05
 
 
 def test_a_still_cell_has_no_path_shape(cfg) -> None:
     got = clips(cfg, swimmer(v=0.0, yaw=0.05, amp=0.6)[0])
-    assert got["body_path_length"].max() < 1.5 and got["body_net_displacement"].max() < 1.5
-    # Jitter adds 2 sigma^2 to the squared radius of gyration; the yaw sways the box too.
+    assert got["path_length"].max() < 1.5 and got["net_displacement"].max() < 1.5
+    # Jitter adds 2 sigma^2 to the squared radius of gyration.
     assert got["radius_gyration"].max() < 1.2
     assert clips(cfg, swimmer(v=0.0)[0])["radius_gyration"].max() < 0.6
-    # Straightness needs 3 x LOCALISATION_NOISE_PX per lag, 15 px/s, as a heading does.
+    # Straightness needs 3 x LOCALISATION_NOISE_PX per lag, 15 px/s.
     for v, defined in ((0.0, False), (10.0, False), (20.0, True)):
         got = clips(cfg, swimmer(v=v, yaw=0.05, amp=0.6)[0])
-        for key in ("straightness", "body_straightness"):
-            assert got[key].notna().all() if defined else got[key].isna().all(), (v, key)
+        assert got["straightness"].notna().all() if defined else got["straightness"].isna().all(), v
 
 
-# A lag picked per window, with a 1.8 px noise floor, read 0.99 rad/s on a straight swim and
-# 1.38 on this 1 rad/s circle.
-@pytest.mark.parametrize("omega,tol", [(1.0, 0.15), (3.0, 0.05)])
-def test_turning_matches_a_circle(cfg, omega, tol) -> None:
-    got = clips(cfg, swimmer(v=50.0, omega=omega)[0])
-    assert abs(got["turn_abs_mean"].mean() / omega - 1) < tol, got["turn_abs_mean"].tolist()
-    valid = got["turn_n_valid"].to_numpy()
-    assert valid[0] == GT_WINDOW - BEFORE, "the first clip starts with the track"
-    assert valid[-1] == GT_WINDOW - AFTER + 1, "the last clip ends with it"
-    assert (valid[1:-1] == GT_WINDOW).all(), "the others read the track around them"
-
-
-@pytest.mark.parametrize("omega", [1.0, 3.0])
-def test_body_turning_matches_a_circle_under_a_beating_flagellum(cfg, omega) -> None:
-    """The body midpoint keeps the circle's heading where the box sways with the beat."""
-    got = clips(cfg, swimmer(v=50.0, omega=omega, amp=1.0, waves=0.6)[0])
-    assert abs(got["body_turn_abs_mean"].mean() / omega - 1) < 0.08, got["body_turn_abs_mean"].tolist()
-
-
-def test_a_beating_cell_that_stays_put_is_immotile_at_the_body(cfg) -> None:
-    got = clips(cfg, swimmer(v=0.0, amp=1.0, waves=0.6)[0])
-    assert (got["body_immotile_frac"] == 1.0).all(), got["body_immotile_frac"].tolist()
+def test_a_beating_cell_that_stays_put_does_not_move(cfg) -> None:
+    """The Head-Base midpoint does not sway with the beat."""
+    still = clips(cfg, swimmer(v=0.0, amp=1.0, waves=0.6)[0])
+    # Jitter alone: 2.8 px/s here.
+    assert still["speed_p90"].max() < 4.0, still["speed_p90"].tolist()
     moving = clips(cfg, swimmer(v=50.0, amp=1.0, waves=0.6)[0])
-    assert (moving["body_immotile_frac"] == 0.0).all()
-
-
-def test_turning_has_a_noise_floor_and_needs_motion(cfg) -> None:
-    straight = clips(cfg, swimmer(v=50.0)[0])
-    # Heading noise over 0.1 s at 50 px/s: about 0.45 rad/s.
-    assert straight["turn_abs_mean"].mean() < 0.6, straight["turn_abs_mean"].tolist()
-    still = clips(cfg, swimmer(v=0.0)[0])
-    assert still["turn_abs_mean"].isna().all() and (still["turn_n_valid"] == 0).all()
+    assert np.abs(moving["speed_median"] - 50.0).max() < 1.5, moving["speed_median"].tolist()
 
 
 @pytest.mark.parametrize("amp", [0.0, 0.6, 1.0])
@@ -723,25 +665,33 @@ def test_a_swinging_tip_is_recovered(cfg) -> None:
 # what a window reads, and guards
 # --------------------------------------------------------------------------- #
 def reach(start: int, end: int, lag: int) -> tuple[int, int]:
-    """The frames ``[lo, hi)`` a window ``[start, end)`` reads: those a turn reads, for its first
-    and last frame."""
-    return start - lag - lag // 2, end + 2 * lag - lag // 2 - 1
+    """The frames ``[lo, hi)`` a window ``[start, end)`` reads: a lag either side."""
+    return start - lag, end + lag
 
 
-def test_a_window_reads_a_turn_either_side_and_nothing_else(cfg) -> None:
+def reach_groups(fps: float) -> dict[int, set[str]]:
+    """Feature names by the frames they read past either end of a window."""
+    groups: dict[int, set[str]] = {}
+    for key in feature_names():
+        groups.setdefault(reach_of(key, fps), set()).add(key)
+    return groups
+
+
+def test_a_window_reads_a_lag_either_side_and_nothing_else(cfg) -> None:
     sub = synthetic_track(300, cfg.n_keypoints, seed=2, drop=(90, 91, 150))
     whole = build_series(sub, cfg, FPS, 0, 300)
     worst, worst_key = 0.0, ""
     for start, length in ((0, 50), (25, 50), (75, 40), (140, 60), (250, 50), (12, 7)):
-        lo, hi = reach(start, start + length, LAG)
-        lo, hi = max(lo, 0), min(hi, 300)
-        window = sub[(sub["frame"] >= lo) & (sub["frame"] < hi)]
-        alone = build_series(window, cfg, FPS, lo, hi - lo)
         a = aggregate_window(whole, start, start + length, FPS, cfg)
-        b = aggregate_window(alone, start, start + length, FPS, cfg)
-        for key, value in diff_features(a, b).items():
-            if value > worst:
-                worst, worst_key = value, key
+        for r, keys in reach_groups(FPS).items():
+            lo, hi = reach(start, start + length, r)
+            lo, hi = max(lo, 0), min(hi, 300)
+            window = sub[(sub["frame"] >= lo) & (sub["frame"] < hi)]
+            alone = build_series(window, cfg, FPS, lo, hi - lo)
+            b = aggregate_window(alone, start, start + length, FPS, cfg)
+            for key, value in diff_features(a, b).items():
+                if key in keys and value > worst:
+                    worst, worst_key = value, key
     assert worst <= TOL, f"{worst_key} differs by {worst:.3e}"
 
 
@@ -756,20 +706,14 @@ def test_a_window_the_series_cannot_answer_is_refused(cfg, start, end) -> None:
 # The feature names are the contract with every fitted model, so they are written out.
 EXPECTED_FEATURES = frozenset({
     "area_mean", "area_std", "aspect_mean", "aspect_std",
-    "speed_mean", "speed_median", "speed_p90", "speed_std", "speed_max",
-    "immotile_frac", "present_frac", "conf_mean", "conf_std", "kpt_conf_mean",
+    "speed_mean", "speed_median", "speed_p90",
+    "present_frac", "conf_mean", "conf_std", "kpt_conf_mean",
     "shape_extent_mean", "shape_extent_std", "shape_pc1_mean", "shape_pc2_mean",
     "shape_elongation",
-    "body_len_mean", "body_len_std",
-    "flagellum_len_mean", "flagellum_len_std", "flagellum_complete_frac",
-    "flagellum_len_cv",
-    "body_speed_mean", "body_speed_median", "body_speed_p90",
+    "body_len_mean",
+    "flagellum_len_mean", "flagellum_complete_frac",
     "path_length", "net_displacement", "straightness", "radius_gyration",
-    "turn_abs_mean", "turn_std", "turn_abs_p90", "turn_n_valid",
-    "body_path_length", "body_net_displacement", "body_straightness", "body_radius_gyration",
-    "body_turn_abs_mean", "body_turn_std", "body_turn_abs_p90", "body_turn_n_valid",
-    "body_immotile_frac",
-    "body_displacement_per_len", "body_rotation_speed",
+    "body_displacement_per_len", "body_rotation_speed", "body_net_rotation_speed",
     "tip_angle_std",
 })
 
@@ -808,19 +752,24 @@ def regress_project(root: Path) -> tuple[int, dict] | None:
             if tdf is None:
                 continue
             f_start, f_end = int(spec.f_start), int(spec.f_end)
-            lo, hi = reach(f_start, f_end, kinematic_lag(fps))
-            lo = max(lo, min(int(tdf["frame"].min()), f_start))
-            hi = min(hi, max(int(tdf["frame"].max()) + 1, f_end))
-            sub = tdf[(tdf["frame"] >= lo) & (tdf["frame"] < hi)].sort_values("frame")
-            if sub.empty:
-                continue
             key = int(spec.track_id)
             if key not in cache:
                 cache[key] = track_series(tdf, man, spec.track_id, cfg, fps)
             whole = aggregate_window(cache[key], f_start, f_end, fps, cfg)
-            alone = aggregate_window(
-                build_series(sub, cfg, fps, lo, hi - lo), f_start, f_end, fps, cfg)
-            accumulate(stats, diff_features(whole, alone))
+            diffs: dict[str, float] = {}
+            for r, keys in reach_groups(fps).items():
+                lo, hi = reach(f_start, f_end, r)
+                lo = max(lo, min(int(tdf["frame"].min()), f_start))
+                hi = min(hi, max(int(tdf["frame"].max()) + 1, f_end))
+                sub = tdf[(tdf["frame"] >= lo) & (tdf["frame"] < hi)].sort_values("frame")
+                if sub.empty:
+                    continue
+                alone = aggregate_window(
+                    build_series(sub, cfg, fps, lo, hi - lo), f_start, f_end, fps, cfg)
+                diffs.update({k: v for k, v in diff_features(whole, alone).items() if k in keys})
+            if not diffs:
+                continue
+            accumulate(stats, diffs)
             n += 1
     return (n, stats) if n else None
 
@@ -834,7 +783,7 @@ def test_real_projects(roots: list[Path]) -> None:
             continue
         n, stats = result
         failed = report(stats, n, str(root))
-        assert not failed, f"{root.name}: columns read past a turn either side: {failed}"
+        assert not failed, f"{root.name}: columns read past a lag either side: {failed}"
         total += n
         for key, entry in stats.items():
             merged = pooled.setdefault(key, {"max": 0.0, "over": 0})

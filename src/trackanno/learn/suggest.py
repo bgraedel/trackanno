@@ -45,7 +45,7 @@ _KAPPA_RESAMPLES = 400
 _KAPPA_MIN_RESAMPLES = 50
 
 # Window-length-dependent columns, named in the mismatch message.
-_LENGTH_DEPENDENT_EXAMPLES = ("path_length", "net_displacement", "speed_std")
+_LENGTH_DEPENDENT_EXAMPLES = ("path_length", "net_displacement", "radius_gyration")
 # cnn* columns, which no current feature table holds.
 _RETIRED_CNN = re.compile(r"^cnn\d+_(mean|std|delta)$")
 

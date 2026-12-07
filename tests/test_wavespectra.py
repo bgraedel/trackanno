@@ -96,9 +96,11 @@ def test_every_output_matches_matlab(key: str) -> None:
     got = spectral_series(px, py, FPS, window=int(frames), hop=int(frames), matlab=True).iloc[0]
     expected = MATLAB[key]
     for column, want in expected.items():
+        if column not in SERIES_COLUMNS:
+            continue
         if column in FREQUENCIES:
             assert got[column] == pytest.approx(want, abs=1e-5), column
-        elif column in ("wave_amp_asym", "wave_amp_para"):
+        elif column == "wave_amp_asym":
             assert got[column] == pytest.approx(want, abs=0.01 * expected["wave_amp_mean"]), column
         else:
             assert got[column] == pytest.approx(want, rel=0.025, abs=1e-4), column
@@ -159,12 +161,23 @@ def test_legendre_coefficients_are_legendrecoeffs() -> None:
 # behaviour of the MATLAB analysis on keypoints
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("freq", [5.3, 8.0, 12.45, 21.7])
-def test_frequency_is_the_peak_bin(freq: float) -> None:
+def test_frequency_is_the_peak_bin_in_matlab(freq: float) -> None:
     """MATLAB reads no finer than the bin: 100/76 Hz in a 75-frame window."""
-    series = spectral_series(*travelling_wave(200, freq_hz=freq), FPS, 75, 25)
+    series = spectral_series(*travelling_wave(200, freq_hz=freq), FPS, 75, 25, matlab=True)
     got = series["wave_freq_hz"].dropna().to_numpy()
     assert len(got) and np.all(np.abs(got - freq) <= BIN_75 / 2 + 1e-9)
     assert np.allclose(got / BIN_75, np.round(got / BIN_75))
+
+
+@pytest.mark.parametrize("freq", [5.3, 8.0, 12.45, 21.7])
+def test_the_frequency_and_amplitude_are_read_between_bins(freq: float) -> None:
+    """Refined at the peak, a beat between two bins neither steps in frequency nor loses amplitude."""
+    series = spectral_series(*travelling_wave(200, freq_hz=freq), FPS, 75, 25)
+    got = series["wave_freq_hz"].dropna().to_numpy()
+    assert len(got) and np.all(np.abs(got - freq) < 0.02), got
+    bins = spectral_series(*travelling_wave(200, freq_hz=freq), FPS, 75, 25, matlab=True)
+    # The bin's reading drops by up to 36%; at the peak it does not depend on the frequency.
+    assert np.all(series["wave_amp_mean"] >= bins["wave_amp_mean"] - 1e-3)
 
 
 def test_a_mirror_image_measures_the_same() -> None:
@@ -174,13 +187,13 @@ def test_a_mirror_image_measures_the_same() -> None:
     for column in SERIES_COLUMNS:
         a, b = here[column].to_numpy(), there[column].to_numpy()
         # A mirror adds pi to every phase; legendreCoeffs' trapz leaks a constant into phi2.
-        atol = 1e-3 if column == "wave_phase_para" else 1e-9
-        assert np.allclose(a, b, rtol=1e-6, atol=atol, equal_nan=True), column
+        assert np.allclose(a, b, rtol=1e-6, atol=1e-9, equal_nan=True), column
 
 
-def test_a_motionless_flagellum_reports_matlabs_first_bin() -> None:
+@pytest.mark.parametrize("matlab", [True, False])
+def test_a_motionless_flagellum_reports_matlabs_first_bin(matlab: bool) -> None:
     """With nothing to choose between, MATLAB's max takes the first searched bin, at zero amplitude."""
-    dead = spectral_series(*travelling_wave(200, amplitude=0.0), FPS, 75, 25)
+    dead = spectral_series(*travelling_wave(200, amplitude=0.0), FPS, 75, 25, matlab=matlab)
     assert np.allclose(dead["wave_freq_hz"], BIN_75)
     assert np.allclose(dead["wave_amp_mean"], 0.0, atol=1e-9)
     assert bool(dead["wave_direction"].isna().all())
@@ -214,51 +227,6 @@ def test_reversal_is_located(window: int) -> None:
     assert bool((direction[finite & (centres > flip + window // 2)] < 0).all())
 
 
-def test_the_quality_outputs_separate_a_wave_from_a_random_walk() -> None:
-    """Dominance, excess and the xy fit error (Fochler et al. reject above 0.2) tell noise apart.
-
-    Phase linearity does not: a spline through seven nodes makes any phase profile smooth.
-    """
-    rng = np.random.default_rng(1)
-    noise_x = np.cumsum(rng.normal(0, 1.0, (200, N_KEYPOINTS)), axis=0) + np.arange(8) * 8.0
-    noise_y = np.cumsum(rng.normal(0, 1.0, (200, N_KEYPOINTS)), axis=0)
-    junk = spectral_series(noise_x, noise_y, FPS, DEFAULT_WINDOW, 25).median()
-    px, py = travelling_wave(200, noise_px=0.2, seed=8)
-    wave = spectral_series(px, py, FPS, DEFAULT_WINDOW, 25).median()
-    assert junk["wave_freq_dominance"] < 0.25 < wave["wave_freq_dominance"]
-    assert junk["wave_excess"] < 3.0 < wave["wave_excess"]
-    assert wave["wave_xy_fit_error"] < 0.1 < junk["wave_xy_fit_error"]
-
-
-# --------------------------------------------------------------------------- #
-# gaps, as the pipeline treats untraced frames
-# --------------------------------------------------------------------------- #
-def test_single_missing_frames_are_bridged() -> None:
-    px, py = travelling_wave(200, noise_px=0.2, seed=8)
-    for frame in (60, 66, 80, 95, 101):
-        px[frame], py[frame] = np.nan, np.nan
-    series = spectral_series(px, py, FPS, 75, 25)
-    full = spectral_series(*travelling_wave(200, noise_px=0.2, seed=8), FPS, 75, 25)
-    assert bool((series["wave_interp_frac"] > 0).any())
-    assert bool((series["wave_bad_window"] == 0).all())
-    assert np.allclose(series["wave_freq_hz"], full["wave_freq_hz"])
-
-
-def test_a_long_gap_marks_the_window_bad() -> None:
-    """A gap longer than the bridge splits the window; the pipeline flags it under 30 good frames."""
-    px, py = travelling_wave(300, noise_px=0.2, seed=8)
-    px[130:170], py[130:170] = np.nan, np.nan
-    series = spectral_series(px, py, FPS, 75, 5)
-    centres = series.index.to_numpy(int)
-    straddling = series[(centres > 130 + 15) & (centres < 170 - 15)]
-    assert len(straddling) and bool((straddling["wave_bad_window"] == 1.0).all())
-    clear = series[(centres + 38 < 130) | (centres - 38 > 170)]
-    assert len(clear) and bool((clear["wave_bad_window"] == 0.0).all())
-
-
-# --------------------------------------------------------------------------- #
-# flow direction, read without a spectrum
-# --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("k_sign", [+1, -1])
 def test_flow_direction_needs_no_resolvable_beat(k_sign: int) -> None:
     """A 2.5 Hz beat is below the window's floor; the flow columns still read it."""
@@ -267,6 +235,7 @@ def test_flow_direction_needs_no_resolvable_beat(k_sign: int) -> None:
     flow = series["wave_flow_direction"].dropna()
     assert float(series["wave_censored"].mean()) > 0.5
     assert len(flow) > 0 and bool((flow == k_sign).all())
+    assert bool((np.sign(series["wave_flow"].dropna()) == k_sign).all())
     assert float(series["wave_flow_coherence"].median()) > 0.8
 
 
@@ -291,6 +260,47 @@ def test_a_standing_wave_has_no_flow_coherence() -> None:
     standing = float(spectral_series(*chain(psi), FPS, 75, 25)["wave_flow_coherence"].median())
     travelling = float(spectral_series(*travelling_wave(200), FPS, 75, 25)["wave_flow_coherence"].median())
     assert standing < 0.2 and standing < 0.5 * travelling
+
+
+def test_the_quality_outputs_separate_a_wave_from_a_random_walk() -> None:
+    """Excess and the xy fit error (Fochler et al. reject above 0.2) tell noise apart.
+
+    Phase linearity does not: a spline through seven nodes makes any phase profile smooth.
+    """
+    rng = np.random.default_rng(1)
+    noise_x = np.cumsum(rng.normal(0, 1.0, (200, N_KEYPOINTS)), axis=0) + np.arange(8) * 8.0
+    noise_y = np.cumsum(rng.normal(0, 1.0, (200, N_KEYPOINTS)), axis=0)
+    junk = spectral_series(noise_x, noise_y, FPS, DEFAULT_WINDOW, 25).median()
+    px, py = travelling_wave(200, noise_px=0.2, seed=8)
+    wave = spectral_series(px, py, FPS, DEFAULT_WINDOW, 25).median()
+    assert junk["wave_excess"] < 3.0 < wave["wave_excess"]
+    assert wave["wave_xy_fit_error"] < 0.1 < junk["wave_xy_fit_error"]
+
+
+# --------------------------------------------------------------------------- #
+# gaps, as the pipeline treats untraced frames
+# --------------------------------------------------------------------------- #
+def test_single_missing_frames_are_bridged() -> None:
+    px, py = travelling_wave(200, noise_px=0.2, seed=8)
+    for frame in (60, 66, 80, 95, 101):
+        px[frame], py[frame] = np.nan, np.nan
+    series = spectral_series(px, py, FPS, 75, 25)
+    full = spectral_series(*travelling_wave(200, noise_px=0.2, seed=8), FPS, 75, 25)
+    assert bool((series["wave_interp_frac"] > 0).any())
+    assert bool((series["wave_bad_window"] == 0).all())
+    assert np.allclose(series["wave_freq_hz"], full["wave_freq_hz"], atol=0.02)
+
+
+def test_a_long_gap_marks_the_window_bad() -> None:
+    """A gap longer than the bridge splits the window; the pipeline flags it under 30 good frames."""
+    px, py = travelling_wave(300, noise_px=0.2, seed=8)
+    px[130:170], py[130:170] = np.nan, np.nan
+    series = spectral_series(px, py, FPS, 75, 5)
+    centres = series.index.to_numpy(int)
+    straddling = series[(centres > 130 + 15) & (centres < 170 - 15)]
+    assert len(straddling) and bool((straddling["wave_bad_window"] == 1.0).all())
+    clear = series[(centres + 38 < 130) | (centres - 38 > 170)]
+    assert len(clear) and bool((clear["wave_bad_window"] == 0.0).all())
 
 
 # --------------------------------------------------------------------------- #

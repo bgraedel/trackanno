@@ -169,7 +169,7 @@ def test_the_named_columns_are_the_ones_the_payload_records(root: Path) -> None:
     wide = list(joblib.load(cfg.paths.work_dir / MODEL_FILE)["columns"])
     assert len(wide) > 4, f"the unnarrowed fit uses many columns: {len(wide)}"
 
-    picked = ["speed_mean", "area_mean", "straightness", "immotile_frac"]
+    picked = ["speed_mean", "area_mean", "straightness", "speed_p90"]
     write_config(config_path, {
         "suggest.feature_groups": ["kinematic"],
         "suggest.feature_columns": picked,

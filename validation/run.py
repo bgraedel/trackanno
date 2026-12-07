@@ -49,11 +49,13 @@ WAVE_TRUTH = {
 }
 KIN_TRUTH = {
     "present_frac": "input", "conf_mean": "input", "conf_std": "input", "kpt_conf_mean": "input",
-    "flagellum_complete_frac": "input", "flagellum_len_mean": "param", "flagellum_len_std": "param",
-    "flagellum_len_cv": "param",
+    "flagellum_complete_frac": "input", "flagellum_len_mean": "param",
 }
+_MOTION = ("speed_mean", "speed_median", "speed_p90", "path_length",
+           "net_displacement", "straightness", "radius_gyration")
 for _name in ts.feature_names():
-    KIN_TRUTH.setdefault(_name, "motion" if _name.startswith("body_") else "clean")
+    KIN_TRUTH.setdefault(_name, "motion" if _name.startswith("body_") or _name in _MOTION
+                         else "clean")
 # Measurements that estimate one of the simulator's beat parameters, shown against it as well.
 PHYSICAL = ("wave_freq_hz", "wave_wavelength_px", "wave_direction", "wave_speed_px_s",
             "wave_length_px", "inst_freq_hz", "inst_wavelength_px", "inst_direction")
@@ -209,8 +211,6 @@ def one_cell(sl, cfg, seed: int, frames: int, window: int, hop: int,
             for key, value in input_truth(noisy, c_lo, c_lo + CLIP_FRAMES).items():
                 row["kin_input_" + key] = value
             row["kin_param_flagellum_len_mean"] = length
-            row["kin_param_flagellum_len_std"] = 0.0
-            row["kin_param_flagellum_len_cv"] = 0.0
             for kind, beat in beats.items():
                 prefix = "true_" if kind == "exact" else f"{kind}_"
                 for key, value in inst.window_values(beat, c_lo, c_lo + CLIP_FRAMES).items():

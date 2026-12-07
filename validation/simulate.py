@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 import importlib.util
 import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,101 @@ def load_simulator(path: str | Path):
     sys.modules[spec.name] = module           # dataclasses look their module up while it loads
     spec.loader.exec_module(module)
     return module
+
+
+@dataclass(frozen=True)
+class Variation:
+    """What a cell does beyond the simulator's own parameters. The default changes nothing.
+
+    The beat runs on its own clock, ``beat_time``, whose rate swings by ``freq_mod`` of the
+    frequency. Along the flagellum the wave is read at ``s + warp s (1 - s)``, so the wavelength
+    changes from base to tip. Tip-to-base beats carry a static bend of ``bend`` rad at the tip,
+    shaped ``s ** bend_shape``. The cell turns at ``spin`` rad/s more, swinging by ``spin_mod``,
+    and its speed swings by ``speed_mod`` of itself.
+    """
+    warp: float = 0.0
+    bend: float = 0.0
+    bend_shape: float = 1.0
+    freq_mod: float = 0.0
+    freq_period: float = 1.0
+    freq_phase: float = 0.0
+    spin: float = 0.0
+    spin_mod: float = 0.0
+    spin_period: float = 1.0
+    spin_phase: float = 0.0
+    speed_mod: float = 0.0
+    speed_period: float = 1.0
+    speed_phase: float = 0.0
+
+    def beat_time(self, t):
+        """The beat's clock at time ``t`` (s)."""
+        w = 2.0 * np.pi / self.freq_period
+        return t - self.freq_mod / w * (np.cos(w * t + self.freq_phase) - np.cos(self.freq_phase))
+
+    def beat_rate(self, t):
+        """How fast the beat's clock runs at time ``t``: the frequency over the simulator's."""
+        return 1.0 + self.freq_mod * np.sin(2.0 * np.pi * t / self.freq_period + self.freq_phase)
+
+    def spin_at(self, t):
+        return self.spin + self.spin_mod * np.sin(2.0 * np.pi * t / self.spin_period
+                                                  + self.spin_phase)
+
+    def speed_factor(self, t):
+        return 1.0 + self.speed_mod * np.sin(2.0 * np.pi * t / self.speed_period
+                                             + self.speed_phase)
+
+
+# Ranges of the variation, chosen to cover what real 100 fps cells read (powa7): rotation to
+# about 4 rad/s, a beat frequency that wanders by about 2 Hz, static bends on fast beats.
+VARY_WARP = 0.35
+VARY_BEND_RAD = 1.2
+VARY_BEND_SHAPE = (1.0, 2.5)
+VARY_FREQ_MOD = 0.15
+VARY_FREQ_PERIOD_S = (1.0, 4.0)
+VARY_SPIN_RAD_S = 4.0
+VARY_SPIN_MOD_RAD_S = 2.0
+VARY_SPIN_PERIOD_S = (0.5, 3.0)
+VARY_SPEED_MOD = 0.5
+VARY_SPEED_PERIOD_S = (0.2, 2.0)
+
+
+def sample_variation(rng: np.random.Generator) -> Variation:
+    u = rng.uniform
+    return Variation(
+        warp=u(-VARY_WARP, VARY_WARP), bend=u(-VARY_BEND_RAD, VARY_BEND_RAD),
+        bend_shape=u(*VARY_BEND_SHAPE), freq_mod=u(0.0, VARY_FREQ_MOD),
+        freq_period=u(*VARY_FREQ_PERIOD_S), freq_phase=u(0.0, 2 * np.pi),
+        spin=u(-VARY_SPIN_RAD_S, VARY_SPIN_RAD_S), spin_mod=u(0.0, VARY_SPIN_MOD_RAD_S),
+        spin_period=u(*VARY_SPIN_PERIOD_S), spin_phase=u(0.0, 2 * np.pi),
+        speed_mod=u(0.0, VARY_SPEED_MOD), speed_period=u(*VARY_SPEED_PERIOD_S),
+        speed_phase=u(0.0, 2 * np.pi))
+
+
+@contextmanager
+def varied(sl, vary: Variation):
+    """The simulator with ``vary`` applied to its beat and motion. The beat functions are called
+    on the beat's clock; the drawn flagellum, the keypoints and the truth all read the same beat."""
+    beat, motion = sl.beat_tangent_angle, sl.get_active_motion
+
+    def beat_tangent_angle(p, t, n_points=80):
+        s, theta = beat(p, t, n_points=n_points)
+        if vary.warp:
+            theta = np.interp(s + vary.warp * s * (1.0 - s), s, theta)
+        if vary.bend:
+            a, b, blend = sl._get_active_mode_blend(p, t)
+            share = (1.0 - blend) * (a == "tip_to_base") + blend * (b == "tip_to_base")
+            theta = theta + share * vary.bend * s ** vary.bend_shape
+        return s, theta
+
+    def get_active_motion(p, t, dt):
+        speed, omega = motion(p, vary.beat_time(t), dt)
+        return speed * vary.speed_factor(t), omega + vary.spin_at(t)
+
+    sl.beat_tangent_angle, sl.get_active_motion = beat_tangent_angle, get_active_motion
+    try:
+        yield sl
+    finally:
+        sl.beat_tangent_angle, sl.get_active_motion = beat, motion
 
 
 def mode_params(sl, p, mode: str) -> tuple[float, float]:
@@ -51,14 +148,21 @@ def body_spine(sl, pw) -> tuple[np.ndarray, np.ndarray]:
 
 
 def simulate(sl, p, fps: float, n_frames: int, pixel_size_um: float, dense: int = 201,
-             move: bool = True, traces: bool = False) -> tuple[pd.DataFrame, dict]:
+             move: bool = True, traces: bool = False,
+             vary: Variation | None = None) -> tuple[pd.DataFrame, dict]:
     """A noise-free track as trackanno reads it, and the simulator's state per frame.
 
     Keypoints follow the simulator's own placement: Head at the posterior pole of the
     straight body axis, Base at the flagellum root, chain nodes evenly spaced in arc length.
     With ``traces`` the state also holds each frame's body spine, its half-width and the
-    dense flagellum, in image px.
+    dense flagellum, in image px. ``vary`` adds what the simulator does not vary itself.
     """
+    vary = vary or Variation()
+    with varied(sl, vary):
+        return _simulate(sl, p, fps, n_frames, pixel_size_um, dense, move, traces, vary)
+
+
+def _simulate(sl, p, fps, n_frames, pixel_size_um, dense, move, traces, vary):
     p = copy.deepcopy(p)
     initial = copy.deepcopy(p)
     optics = sl.OpticsParams(pixel_size_um=pixel_size_um)
@@ -67,12 +171,13 @@ def simulate(sl, p, fps: float, n_frames: int, pixel_size_um: float, dense: int 
     swim_centres, swim_orientations = [], []
     for i in range(n_frames):
         t = i / fps
+        tb = vary.beat_time(t)
         p_px = sl._parasite_lengths_to_px(p, optics)
         # The swimming itself, before the body rocks with the beat.
         swim_centres.append((p_px.center_x, p_px.center_y))
         swim_orientations.append(p_px.body_orientation)
-        pw = sl._apply_body_wobble(p_px, t)
-        flag = np.asarray(sl.flagellum_curve(pw, t, n_points=n_pts), dtype=float)
+        pw = sl._apply_body_wobble(p_px, tb)
+        flag = np.asarray(sl.flagellum_curve(pw, tb, n_points=n_pts), dtype=float)
         head = np.array([pw.center_x, pw.center_y]) - (pw.body_length / 2) * np.array(
             [np.cos(pw.body_orientation), np.sin(pw.body_orientation)])
         chain = [np.asarray(q, dtype=float) for q in sl._flag_chain_points(flag, N_INTERIOR)]
@@ -84,7 +189,7 @@ def simulate(sl, p, fps: float, n_frames: int, pixel_size_um: float, dense: int 
         for k, (x, y) in enumerate(pts):
             row[f"kp_x_{k}"], row[f"kp_y_{k}"], row[f"kp_c_{k}"] = x, y, 1.0
         rows.append(row)
-        _, th = sl.beat_tangent_angle(p_px, t, n_points=dense)
+        _, th = sl.beat_tangent_angle(p_px, tb, n_points=dense)
         theta.append(th)
         # The drawn curve's angle against the Head-Base axis, beyond the beat's own, fitted over
         # every segment (the first segment alone carries the beat at the base with it).
@@ -112,6 +217,9 @@ def simulate(sl, p, fps: float, n_frames: int, pixel_size_um: float, dense: int 
         "swim_centre": np.asarray(swim_centres),
         "swim_orientation": np.asarray(swim_orientations),
         "ppum": ppum,
+        "variation": vary,
+        "beat_time": vary.beat_time(np.arange(n_frames) / fps),
+        "beat_rate": vary.beat_rate(np.arange(n_frames) / fps),
     }
     if traces:
         state["body_spine"] = spines
@@ -132,7 +240,7 @@ def add_noise(track: pd.DataFrame, body_px: float, flagellum_px: float, seed: in
 
 
 def active_mode(sl, p, t0: float, t1: float) -> str | None:
-    """The one beat mode active over [t0, t1] outside any blend, else None."""
+    """The one beat mode active over beat times [t0, t1] outside any blend, else None."""
     states = [sl._get_active_mode_blend(p, t) for t in np.linspace(t0, t1, 12)]
     if all(a == b == states[0][0] and blend == 0.0 for a, b, blend in states):
         return states[0][0]

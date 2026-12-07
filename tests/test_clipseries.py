@@ -107,18 +107,11 @@ def test_a_window_reaching_past_the_track_is_blank_there() -> None:
     ("speed_mean", "speed", True),
     ("speed_median", "speed", True),
     ("speed_p90", "speed", True),
-    ("speed_max", "speed", True),
-    ("speed_std", "speed", False),
-    ("immotile_frac", "immotile", False),
-    ("body_len_std", "body_len", False),
+    ("body_len_mean", "body_len", True),
     ("flagellum_len_mean", "flagellum_len", True),
     ("area_mean", "area", True),
     ("shape_elongation", "shape_elong", True),
     ("body_rotation_speed", "body_rotation", True),
-    ("turn_abs_mean", "turn", True),
-    ("turn_abs_p90", "turn", True),
-    ("turn_std", "turn", False),
-    ("body_turn_abs_mean", "body_turn", True),
     ("tip_angle_std", "tip_ang", False),
 ])
 def test_a_column_maps_to_its_series(column: str, source: str, scale: bool) -> None:
@@ -127,8 +120,8 @@ def test_a_column_maps_to_its_series(column: str, source: str, scale: bool) -> N
 
 
 @pytest.mark.parametrize("column", [
-    "wave_freq_hz", "wave_angular_amp", "straightness", "path_length", "turn_n_valid",
-    "body_radius_gyration", "flagellum_len_cv", "ctx_speed_mean", "emb_dino_00", "clip_id",
+    "wave_freq_hz", "wave_angular_amp", "straightness", "path_length",
+    "radius_gyration", "body_displacement_per_len", "ctx_speed_mean", "emb_dino_00", "clip_id",
 ])
 def test_other_columns_have_none(column: str) -> None:
     assert series_source(column) is None and not same_scale(column)
@@ -148,7 +141,7 @@ def test_a_box_only_project_has_no_beat_or_pose_series(cfg, root) -> None:
 # --------------------------------------------------------------------------- #
 # curves over a clip
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("column", ["speed_mean", "body_len_std", "area_mean", "flagellum_len_mean"])
+@pytest.mark.parametrize("column", ["speed_mean", "body_len_mean", "area_mean", "flagellum_len_mean"])
 def test_a_track_curve_is_build_series_over_the_clip(cfg, track, source, column) -> None:
     curve = source.curve(column, TRACK, *CLIP)
     series = build_series(track, cfg, FPS, 0, 300)
@@ -166,9 +159,6 @@ def test_the_summary_reads_the_frames_marked_used(source, features) -> None:
     rotation = source.curve("body_rotation_speed", TRACK, *CLIP)
     assert rotation.unit == "rad/s" and np.isfinite(rotation.values).all()
     assert np.mean(rotation.values) == pytest.approx(features["body_rotation_speed"], rel=1e-12)
-    turn = source.curve("turn_abs_mean", TRACK, *CLIP)
-    if np.isfinite(features["turn_abs_mean"]):
-        assert np.nanmean(turn.values) == pytest.approx(features["turn_abs_mean"], rel=1e-12)
     tip = source.curve("tip_angle_std", TRACK, *CLIP)
     assert np.nanstd(tip.values) == pytest.approx(features["tip_angle_std"], rel=1e-12)
 

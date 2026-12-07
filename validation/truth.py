@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from trackanno.measure import instantaneous as inst
+from trackanno.measure import trackseries as ts
 from trackanno.measure import wavespectra as ws
 
 
@@ -55,11 +56,12 @@ def physical_truth(mode: str, freq: float, wavelength_px: float, length_px: floa
 
 
 def exact_beat(theta: np.ndarray, s: np.ndarray, length_px: float, fps: float, freq: float,
-               n_points: int, sign: float = 1.0) -> dict:
+               n_points: int, sign: float = 1.0, beat_time: np.ndarray | None = None) -> dict:
     """The beat over these frames straight from the exact angle (frames x s), with no smoothing:
     at ``n_points`` points along the first 0.9 of the flagellum, a least-squares sinusoid at the
-    simulator's frequency plus a constant per point. ``sign`` is the track's sign of the mean
-    angle, as the per-frame readout sets it. Without a beat (``freq`` NaN) the amplitudes are 0."""
+    simulator's frequency on the beat's clock (``beat_time`` per frame, s; frame times if None)
+    plus a constant per point. ``sign`` is the track's sign of the mean angle, as the per-frame
+    readout sets it. Without a beat (``freq`` NaN) the amplitudes are 0."""
     u = np.linspace(0.0, ws.LENGTH_SHARE, n_points)
     angle = np.array([np.interp(u, s, row) for row in theta])
     ds = ws.LENGTH_SHARE * length_px / (n_points - 1)
@@ -82,7 +84,7 @@ def exact_beat(theta: np.ndarray, s: np.ndarray, length_px: float, fps: float, f
     if not np.isfinite(freq):
         out.update(amp_mean=0.0, amp_asym=0.0, amp_para=0.0, amp_integral=0.0)
         return out
-    t = np.arange(angle.shape[0]) / fps
+    t = np.arange(angle.shape[0]) / fps if beat_time is None else np.asarray(beat_time, float)
     omega = 2.0 * np.pi * freq
     design = np.column_stack([np.ones_like(t), np.cos(omega * t), np.sin(omega * t)])
     coef = np.linalg.lstsq(design, angle, rcond=None)[0]
@@ -95,7 +97,7 @@ def exact_beat(theta: np.ndarray, s: np.ndarray, length_px: float, fps: float, f
     p_c = inst._legendre_rows(phase[None])[0]
     slope, rsq = ws._phase_line(phase, arc)
     out.update(amp_mean=a_c[0], amp_asym=a_c[1], amp_para=a_c[2],
-               amp_integral=float(amp @ weights), phase_asym=p_c[1], phase_para=p_c[2],
+               amp_integral=float(amp @ weights), phase_asym=p_c[1],
                phase_slope=float(slope), phase_rsq=float(rsq),
                phase_cycles=float(np.ptp(phase) / (2.0 * np.pi)))
     out["wavelength"] = (2.0 * np.pi / abs(slope)
@@ -118,23 +120,24 @@ def swim_rates(state: dict, fps: float) -> tuple[np.ndarray, np.ndarray]:
     return speed, omega
 
 
-def swim_truth(state: dict, speed: np.ndarray, omega: np.ndarray, lo: int, hi: int,
-               immotile_px_s: float) -> dict:
+def swim_truth(state: dict, speed: np.ndarray, omega: np.ndarray, lo: int, hi: int) -> dict:
     """The swimming over frames [lo, hi), as each motion column defines it."""
     v, w = speed[lo:hi], omega[lo:hi]
     centre = state["swim_centre"][lo:hi]
     path = float(np.hypot(*np.diff(centre, axis=0).T).sum())
     net = float(np.hypot(*(centre[-1] - centre[0])))
     gyration = float(np.sqrt(np.mean(((centre - centre.mean(axis=0)) ** 2).sum(axis=1))))
-    moving = w[v > 1e-9]                  # a heading needs a move
-    out = {"speed_mean": v.mean(), "speed_median": np.median(v),
-           "speed_p90": np.percentile(v, 90), "speed_std": v.std(), "speed_max": v.max(),
-           "immotile_frac": float((v < immotile_px_s).mean()),
+    out = {"speed_mean": v.mean(), "speed_median": np.median(v), "speed_p90": np.percentile(v, 90),
            "rotation_abs_mean": float(np.abs(w).mean()), "net_displacement": net,
            "path_length": path, "straightness": net / path if path > 0 else np.nan,
            "radius_gyration": gyration}
-    if moving.size >= 2:
-        out.update(turn_abs_mean=float(np.abs(moving).mean()),
-                   turn_abs_p90=float(np.percentile(np.abs(moving), 90)),
-                   turn_std=float(moving.std()))
+    # The net turn over NET_ROTATION_HALF_S either side of each frame, where the track has it.
+    if state.get("fps"):
+        half = max(1, round(ts.NET_ROTATION_HALF_S * float(state["fps"])))
+        i = np.arange(lo, hi)
+        i = i[(i - half >= 0) & (i + half < len(omega))]
+        if i.size:
+            heading = np.unwrap(state["swim_orientation"])
+            net = (heading[i + half] - heading[i - half]) * float(state["fps"]) / (2 * half)
+            out["net_rotation_abs_mean"] = float(np.abs(net).mean())
     return out

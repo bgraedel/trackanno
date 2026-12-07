@@ -13,42 +13,31 @@ __all__ = ["describe"]
 _REDUCED = {"mean": "mean", "median": "median", "p90": "90th percentile", "std": "spread (std)",
             "max": "maximum"}
 
-# Window functionals of a position; the body_ ones are the same for the Head-Base midpoint.
-_PATH = {
-    "path_length": "path of the box centre over the clip: mean speed times duration (px)",
-    "net_displacement": "straight-line distance from the box centre's first position to its last (px)",
-    "straightness": "net displacement over path length; 1 is a straight path",
-    "radius_gyration": "spread of the box centre's positions around their mean (px)",
-    "turn_abs_mean": "change of the box centre's heading over 0.1 s, absolute mean (rad/s)",
-    "turn_abs_p90": "change of the box centre's heading over 0.1 s, 90th percentile of its size (rad/s)",
-    "turn_std": "change of the box centre's heading over 0.1 s, spread (rad/s)",
-    "turn_n_valid": "frames with a heading change: the centre moved clear of the keypoint jitter",
-}
-
+# The cell's position is the Head-Base midpoint, or the box centre without keypoints.
 _NAMED = {
-    **_PATH,
-    **{f"body_{k}": v.replace("box centre", "Head-Base midpoint") for k, v in _PATH.items()},
+    "path_length": "path of the cell over the clip: mean speed times duration (px)",
+    "net_displacement": "straight-line distance from the cell's first position to its last (px)",
+    "straightness": "net displacement over path length; 1 is a straight path",
+    "radius_gyration": "spread of the cell's positions around their mean (px)",
     "body_displacement_per_len": "net displacement of the Head-Base midpoint in body lengths",
     "body_rotation_speed": "rotation of the Head-Base axis, mean absolute rate from a cubic fitted "
                            "over 0.2 s around each frame (rad/s)",
-    "flagellum_len_cv": "spread of the flagellum length over its mean",
+    "body_net_rotation_speed": "net turn of the Head-Base axis, mean absolute slope of a line "
+                               "fitted over 1 s around each frame (rad/s)",
     "tip_angle_std": "spread of the Base-to-Tip direction against the body axis (rad)",
     # the beat over a longer window, as the MATLAB pipeline measures it
-    "wave_freq_hz": "beat frequency over the spectral window: the strongest bin above 1 Hz, "
+    "wave_freq_hz": "beat frequency over the spectral window: the strongest peak above 1 Hz, "
                     "summed along the flagellum (Hz)",
     "wave_freq_proximal_hz": "beat frequency of the third of the flagellum nearest the base (Hz)",
     "wave_freq_central_hz": "beat frequency of the middle third of the flagellum (Hz)",
     "wave_freq_distal_hz": "beat frequency of the third of the flagellum nearest the tip (Hz)",
     "wave_amp_mean": "beat amplitude along the flagellum, mean (Legendre 0)",
     "wave_amp_asym": "beat amplitude along the flagellum, base to tip trend (Legendre 1)",
-    "wave_amp_para": "beat amplitude along the flagellum, curvature of its profile (Legendre 2)",
     "wave_amp_integral": "beat amplitude integrated along the flagellum (rad px)",
     "wave_phase_asym": "phase along the flagellum, trend (Legendre 1)",
-    "wave_phase_para": "phase along the flagellum, curvature (Legendre 2)",
     "wave_phase_rsq": "how straight the phase is along the flagellum (R², 1 is a clean travelling wave)",
     "wave_phase_cycles": "waves on the flagellum: range of the phase over 2 pi",
     "wave_static_mean": "time-mean bend of the flagellum: its absolute mean angle along it (rad)",
-    "wave_freq_dominance": "share of the flagellum's moving amplitude at the beat frequency",
     "wave_fit_error": "relative error of the angle rebuilt from its mean and the beat frequency",
     "wave_xy_fit_error": "relative error of the shape rebuilt the same way",
     "wave_disp_amp_max": "largest sideways travel of a point on the flagellum, half range (px)",
@@ -69,9 +58,10 @@ _NAMED = {
     "wave_resolvable_hz": "slowest beat the window resolves (Hz)",
     "wave_interp_frac": "share of the window's frames bridged over a gap",
     "wave_window_frames": "frames in the window analysed",
-    "wave_flow": "wave direction from how the angle moves along the flagellum, no spectrum",
-    "wave_flow_coherence": "how consistent that direction is",
-    "wave_flow_direction": "that direction as +1 base to tip, -1 tip to base",
+    "wave_flow": "direction score from how the angle moves along the flagellum, no spectrum: "
+                 "+ base to tip, - tip to base; noise shrinks it toward 0",
+    "wave_flow_coherence": "how consistent that direction is; noise shrinks it toward 0",
+    "wave_flow_direction": "sign of wave_flow: +1 base to tip, -1 tip to base",
     "wave_freq_drift_hz": "spread of the beat frequency in nearby windows (Hz)",
     "wave_freq_track_sd_hz": "spread of the beat frequency over the whole track (Hz)",
     # the beat per frame, from a wavelet transform
@@ -85,7 +75,6 @@ _NAMED = {
     "inst_amp_asym": "beat amplitude along the flagellum per frame, trend (Legendre 1), median",
     "inst_amp_para": "beat amplitude along the flagellum per frame, curvature (Legendre 2), median",
     "inst_phase_asym": "phase along the flagellum per frame, trend (Legendre 1), median",
-    "inst_phase_para": "phase along the flagellum per frame, curvature (Legendre 2), median",
     "inst_phase_slope": "slope of the phase along the flagellum per frame, median (rad/px)",
     "inst_wavelength_px": "wavelength per frame, median (px)",
     "inst_direction": "wave direction per frame, median: +1 base to tip, -1 tip to base",

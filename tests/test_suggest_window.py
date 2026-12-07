@@ -144,7 +144,7 @@ def test_a_mismatched_window_is_reported_with_both_numbers(root: Path) -> None:
     assert "50" in message and "100" in message, message
     assert "value" in message.lower() and "window length changes" in message.lower(), (
         f"the message names the mechanism: {message}")
-    assert sum(c in message for c in ("path_length", "net_displacement", "speed_std")) >= 2, (
+    assert sum(c in message for c in ("path_length", "net_displacement", "radius_gyration")) >= 2, (
         f"the message names window-dependent columns: {message}")
     assert "retrain" in message.lower() and "restore" in message.lower(), message
     assert "25" in suggester.window_problem(25), "a shorter window is a mismatch too"

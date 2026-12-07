@@ -9,8 +9,11 @@ does (``clipfeatures.window_features``) on the jittered track and the noise-free
 true value of every column: the simulator's parameters; its exact tangent angle with no smoothing;
 its swimming before the body rocks with the beat; its exact outline; or what was fed in. Columns
 with no physical value (signal-to-noise and fit statistics) take the same analysis of the exact
-flagellum. ``merge`` reads every part under ``--parts`` and writes accuracy.csv and accuracy.md;
-``report`` puts several merged runs on one page.
+flagellum. Each cell also varies what the simulator holds fixed (``simulate.Variation``): the
+wavelength along the flagellum, a static bend on tip-to-base beats, the beat frequency over time,
+and the turning and speed; ``--no-vary`` turns that off. ``merge`` reads every part under
+``--parts`` and writes accuracy.csv and accuracy.md; ``report`` puts several merged runs on one
+page.
 """
 
 from __future__ import annotations
@@ -27,7 +30,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from simulate import (  # noqa: E402
-    N_KEYPOINTS, active_mode, add_real_noise, load_simulator, mode_params, simulate,
+    N_KEYPOINTS, Variation, active_mode, add_real_noise, load_simulator, mode_params,
+    sample_variation, simulate,
 )
 from truth import (  # noqa: E402
     beat_truth, exact_beat, swim_rates, swim_truth, tip_angles, wave_truth,
@@ -60,42 +64,39 @@ _KIND = {
     **{c: SIMULATOR for c in ("wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz",
                               "wave_freq_distal_hz", "wave_direction", "wave_flow_direction",
                               "wave_length_px", "wave_freq_drift_hz", "wave_freq_track_sd_hz",
-                              "inst_freq_hz", "inst_direction",
-                              "flagellum_len_mean", "flagellum_len_std", "flagellum_len_cv")},
-    **{c: ANGLE for c in ("wave_amp_mean", "wave_amp_asym", "wave_amp_para", "wave_amp_integral",
-                          "wave_phase_asym", "wave_phase_para", "wave_phase_rsq",
+                              "inst_freq_hz", "inst_freq_sd_hz", "inst_direction",
+                              "flagellum_len_mean")},
+    **{c: ANGLE for c in ("wave_amp_mean", "wave_amp_asym", "wave_amp_integral",
+                          "wave_phase_asym", "wave_phase_rsq",
                           "wave_phase_cycles", "wave_phase_slope", "wave_wavelength_px",
                           "wave_wavelength_ratio", "wave_speed_px_s", "wave_static_mean",
                           "wave_static_asym", "wave_static_para", "wave_disp_amp_mean",
                           "wave_disp_amp_max", "wave_disp_amp_tip", "wave_angular_amp",
                           "inst_amp_mean", "inst_amp_asym", "inst_amp_para", "inst_phase_asym",
-                          "inst_phase_para", "inst_phase_slope", "inst_wavelength_px",
+                          "inst_phase_slope", "inst_wavelength_px",
                           "inst_angle_mean", "inst_angle_sd", "inst_curvature_mean",
                           "tip_angle_std")},
-    **{c: SAME for c in ("wave_freq_dominance", "wave_fit_error", "wave_xy_fit_error",
+    **{c: SAME for c in ("wave_fit_error", "wave_xy_fit_error",
                          "wave_bad_window", "wave_censored", "wave_resolvable_hz",
-                         "wave_window_frames", "inst_freq_sd_hz")},
+                         "wave_window_frames")},
     # Signal over noise: the exact flagellum has no noise, so these have no true value.
     **{c: NONE for c in ("wave_excess", "inst_excess", "inst_confident_frac", "inst_uncertain")},
     **{c: INPUT for c in ("present_frac", "conf_mean", "conf_std", "kpt_conf_mean",
                           "flagellum_complete_frac", "wave_interp_frac")},
     **{c: OUTLINE for c in ("area_mean", "area_std", "aspect_mean", "aspect_std")},
-    # The chord flow depends on how finely the flagellum is sampled, and the body length is the
-    # Head-Base distance, shorter than a bent body's arc: both judged on the clean keypoints.
+    # The body length is the Head-Base distance, shorter than a bent body's arc, the shape
+    # columns read the keypoints, and the chord flow depends on how finely the flagellum is
+    # sampled: judged on the clean keypoints.
     **{c: KEYPOINTS for c in ("shape_extent_mean", "shape_extent_std", "shape_pc1_mean",
-                              "shape_pc2_mean", "shape_elongation", "turn_n_valid",
-                              "body_turn_n_valid", "wave_flow", "wave_flow_coherence",
-                              "body_len_mean", "body_len_std")},
+                              "shape_pc2_mean", "shape_elongation", "body_len_mean",
+                              "wave_flow", "wave_flow_coherence")},
 }
-# Motion columns and the swimming quantity each reads (box centre and Head-Base midpoint alike).
-_SWIM = {"speed_mean": "speed_mean", "speed_median": "speed_median", "speed_p90": "speed_p90",
-         "speed_std": "speed_std", "speed_max": "speed_max", "immotile_frac": "immotile_frac",
-         "turn_abs_mean": "turn_abs_mean", "turn_abs_p90": "turn_abs_p90", "turn_std": "turn_std",
-         "net_displacement": "net_displacement", "path_length": "path_length",
-         "straightness": "straightness", "radius_gyration": "radius_gyration"}
-SWIM_OF = {**_SWIM, **{"body_" + k: v for k, v in _SWIM.items() if "std" not in k
-                       or k == "turn_std"},
-           "body_rotation_speed": "rotation_abs_mean", "body_displacement_per_len": "per_len"}
+# Motion columns and the swimming quantity each reads.
+SWIM_OF = {**{c: c for c in ("speed_mean", "speed_median", "speed_p90", "net_displacement",
+                             "path_length", "straightness", "radius_gyration")},
+           "body_rotation_speed": "rotation_abs_mean",
+           "body_net_rotation_speed": "net_rotation_abs_mean",
+           "body_displacement_per_len": "per_len"}
 AGREE = {"wave_direction", "wave_flow_direction", "inst_direction", "wave_bad_window",
          "wave_censored"}
 REL = {"wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz", "wave_freq_distal_hz",
@@ -110,23 +111,57 @@ FEATURES = set(cf.feature_schema()) | set(cf.context_names())
 # real project's units.
 PX_POWER = {
     **{c: 1 for c in ("shape_extent_mean", "shape_extent_std", "shape_pc1_mean", "shape_pc2_mean",
-                      "body_len_mean", "body_len_std", "flagellum_len_mean", "flagellum_len_std",
-                      "path_length", "net_displacement", "radius_gyration", "body_path_length",
-                      "body_net_displacement", "body_radius_gyration", "wave_disp_amp_max",
+                      "body_len_mean", "flagellum_len_mean",
+                      "path_length", "net_displacement", "radius_gyration", "wave_disp_amp_max",
                       "wave_disp_amp_mean", "wave_disp_amp_tip", "wave_length_px",
                       "wave_wavelength_px", "inst_wavelength_px", "wave_amp_integral", "speed_mean",
-                      "speed_median", "speed_p90", "speed_std", "speed_max", "body_speed_mean",
-                      "body_speed_median", "body_speed_p90", "wave_speed_px_s")},
+                      "speed_median", "speed_p90", "wave_speed_px_s")},
     "area_mean": 2, "area_std": 2,
     "wave_phase_slope": -1, "inst_phase_slope": -1, "inst_curvature_mean": -1,
 }
-FRAME_POWER = {"turn_n_valid": 1, "body_turn_n_valid": 1, "wave_window_frames": 1}
+FRAME_POWER = {"wave_window_frames": 1}
 # A column's own real spread holds its own error, which flatters a noisy column. Where the
 # per-frame readout measures the same quantity better, its real spread is the yardstick.
 YARDSTICK = {"wave_phase_slope": "inst_phase_slope", "wave_wavelength_px": "inst_wavelength_px",
              "wave_amp_mean": "inst_amp_mean", "wave_amp_asym": "inst_amp_asym",
-             "wave_amp_para": "inst_amp_para", "wave_phase_asym": "inst_phase_asym",
-             "wave_phase_para": "inst_phase_para"}
+             "wave_phase_asym": "inst_phase_asym"}
+
+
+# What a row can say: its truth is independent of the pipeline and the simulator varies it at least
+# as much as the error (TESTED); independent, but held (nearly) fixed (ERROR_ONLY); the same analysis
+# of cleaner input (OWN); or nothing to compare with (NO_TRUTH, and INPUT for what was fed in).
+TESTED, ERROR_ONLY, OWN, NO_TRUTH = "tested", "error only", "own analysis", "no truth"
+INDEPENDENT = {SIMULATOR, ANGLE, SWIMMING, OUTLINE}
+RANGE_TESTED = 1.0           # truth spread over error spread at which a row counts as tested
+
+
+def _robust_sd(values: np.ndarray) -> float:
+    values = values[np.isfinite(values)]
+    return float(1.4826 * np.median(np.abs(values - np.median(values)))) if values.size >= 5 else np.nan
+
+
+def truth_range(got: np.ndarray, want: np.ndarray, err: str, logged: bool) -> float:
+    """How far the simulator spreads the truth, in units of the error's spread (both robust; on a
+    log scale of the size for relative errors)."""
+    both = np.isfinite(got) & np.isfinite(want)
+    g, w = got[both], want[both]
+    if err == "rel" or logged:
+        keep = g * w > 0
+        g, w = np.log10(np.abs(g[keep])), np.log10(np.abs(w[keep]))
+    spread, error = _robust_sd(w), _robust_sd(g - w)
+    if not np.isfinite(spread) or not np.isfinite(error):
+        return np.nan
+    return spread / error if error > 0 else (np.inf if spread > 0 else 0.0)
+
+
+def test_of(kind: str, err: str, rng: float) -> str:
+    if kind in (SAME, KEYPOINTS):
+        return OWN
+    if kind not in INDEPENDENT:
+        return NO_TRUTH if kind == NONE else INPUT
+    if err == "agree":
+        return TESTED
+    return TESTED if np.isfinite(rng) and rng >= RANGE_TESTED else ERROR_ONLY
 
 
 def frames_of(seconds: float, fps: float) -> int:
@@ -247,7 +282,7 @@ def input_truth(noisy: pd.DataFrame, lo: int, hi: int) -> dict:
 def motion_truth(state, speed, omega, lo, hi, noisy, clean_row: dict, body_len: float,
                  prefix: str = "") -> dict:
     """The motion, outline and input columns over frames [lo, hi), keyed ``prefix + column``."""
-    swim = swim_truth(state, speed, omega, lo, hi, cf.IMMOTILE_PX_PER_SEC)
+    swim = swim_truth(state, speed, omega, lo, hi)
     swim["per_len"] = swim["net_displacement"] / body_len
     out = {}
     for column, quantity in SWIM_OF.items():
@@ -265,6 +300,7 @@ def wave_windows(sl, p, state, noisy, fps: float, frames: int, window: int, hop:
     theta, s, length = state["theta"], state["s"], state["flagellum_len_px"]
     sign = -1.0 if np.median(theta[:, s <= ws.LENGTH_SHARE].mean(axis=1)) < 0 else 1.0
     head_base = state["head_base_px"]
+    clock, rate = state["beat_time"], state["beat_rate"]
     complete = np.zeros(frames, bool)
     chain = noisy[[f"kp_x_{k}" for k in range(N_KEYPOINTS)]].notna().all(axis=1).to_numpy()
     complete[noisy.frame.to_numpy(int)[chain]] = True
@@ -273,7 +309,7 @@ def wave_windows(sl, p, state, noisy, fps: float, frames: int, window: int, hop:
     rows, centres = [], []
     for start in starts:
         lo, hi = int(start), int(start) + m
-        mode = active_mode(sl, p, lo / fps, (hi - 1) / fps)
+        mode = active_mode(sl, p, clock[lo], clock[hi - 1])
         out = {c: np.nan for c in ws.SERIES_COLUMNS}
         # The dropped frames, bridged as the pipeline bridges them.
         block, bridged, _ = ws._good_frame_range(~complete[lo:hi])
@@ -282,9 +318,9 @@ def wave_windows(sl, p, state, noisy, fps: float, frames: int, window: int, hop:
             freq, lam_um = mode_params(sl, p, mode)
             beating = mode in ("tip_to_base", "base_to_tip")
             e = exact_beat(theta[lo:hi], s, length, fps, freq if beating else np.nan,
-                           ws.N_SAMPLES, sign)
+                           ws.N_SAMPLES, sign, clock[lo:hi] - clock[lo])
             same = wave_truth(theta[lo:hi], s, length, head_base[lo:hi], fps)
-            for c in ("wave_freq_dominance", "wave_fit_error", "wave_xy_fit_error", "wave_excess",
+            for c in ("wave_fit_error", "wave_xy_fit_error", "wave_excess",
                       "wave_bad_window", "wave_censored", "wave_resolvable_hz",
                       "wave_window_frames"):
                 out[c] = same.get(c, np.nan)
@@ -292,26 +328,27 @@ def wave_windows(sl, p, state, noisy, fps: float, frames: int, window: int, hop:
                        wave_static_para=e["static_para"], wave_angular_amp=e["angular_amp"],
                        wave_disp_amp_mean=e["disp_mean"], wave_disp_amp_max=e["disp_max"],
                        wave_disp_amp_tip=e["disp_tip"], wave_amp_mean=e["amp_mean"],
-                       wave_amp_asym=e["amp_asym"], wave_amp_para=e["amp_para"],
+                       wave_amp_asym=e["amp_asym"],
                        wave_amp_integral=e["amp_integral"], wave_length_px=length)
             if beating:
                 direction = -1.0 if mode == "tip_to_base" else 1.0
                 for c in ("wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz",
                           "wave_freq_distal_hz"):
-                    out[c] = freq
-                out.update(wave_phase_asym=e["phase_asym"], wave_phase_para=e["phase_para"],
+                    out[c] = freq * float(rate[lo:hi].mean())
+                out.update(wave_phase_asym=e["phase_asym"],
                            wave_phase_rsq=e["phase_rsq"], wave_phase_cycles=e["phase_cycles"],
                            wave_phase_slope=e["phase_slope"], wave_wavelength_px=e["wavelength"],
                            wave_wavelength_ratio=e["wavelength"] / length,
-                           wave_freq_drift_hz=0.0, wave_flow_direction=direction)
+                           wave_flow_direction=direction)
         rows.append(out)
         centres.append(int(start) + m // 2)
     table = pd.DataFrame(rows, index=pd.Index(centres, name="frame"))
     # Over the windows the pipeline keeps: not censored, not bad.
     kept = (table["wave_censored"] != 1.0) & (table["wave_bad_window"] != 1.0)
-    steady = table.loc[kept, "wave_freq_hz"].dropna()
-    if steady.size >= 3:
-        table["wave_freq_track_sd_hz"] = float(steady.std(ddof=1))
+    steady = table["wave_freq_hz"].where(kept)
+    table["wave_freq_drift_hz"] = ws._local_spread(steady.to_numpy(float), max(1, m // hop))
+    if steady.notna().sum() >= 3:
+        table["wave_freq_track_sd_hz"] = float(steady.dropna().std(ddof=1))
     return table
 
 
@@ -322,7 +359,8 @@ def clip_wave_truth(table: pd.DataFrame, lo: int, hi: int, mode: str, freq: floa
         direction = -1.0 if mode == "tip_to_base" else 1.0
         out["wave_direction"] = direction
         out["wave_flow_direction"] = direction
-        out["wave_speed_px_s"] = direction * out.get("wave_wavelength_px", np.nan) * freq
+        out["wave_speed_px_s"] = (direction * out.get("wave_wavelength_px", np.nan)
+                                  * out.get("wave_freq_hz", freq))
     else:
         for c in ("wave_direction", "wave_flow_direction", "wave_speed_px_s"):
             out[c] = np.nan
@@ -334,7 +372,9 @@ def clip_inst_truth(state, lo: int, hi: int, mode: str, freq: float, fps: float,
     theta, s, length = state["theta"], state["s"], state["flagellum_len_px"]
     sign = -1.0 if np.median(theta[:, s <= ws.LENGTH_SHARE].mean(axis=1)) < 0 else 1.0
     beating = mode in ("tip_to_base", "base_to_tip")
-    e = exact_beat(theta[lo:hi], s, length, fps, freq if beating else np.nan, inst.N_POINTS, sign)
+    clock, rate = state["beat_time"][lo:hi], state["beat_rate"][lo:hi]
+    e = exact_beat(theta[lo:hi], s, length, fps, freq if beating else np.nan, inst.N_POINTS, sign,
+                   clock - clock[0])
     same = inst.window_values(exact_series, lo, hi)
     out = {"inst_amp_mean": e["amp_mean"], "inst_amp_asym": e["amp_asym"],
            "inst_amp_para": e["amp_para"], "inst_angle_mean": e["angle_mean"],
@@ -343,10 +383,11 @@ def clip_inst_truth(state, lo: int, hi: int, mode: str, freq: float, fps: float,
            "inst_confident_frac": same.get("inst_confident_frac", np.nan),
            "tip_angle_std": float(np.std(tip_angles(theta[lo:hi], s)))}
     if beating:
-        # A second wave at another frequency makes the frequency vary: the exact flagellum's spread.
-        out.update(inst_freq_hz=freq, inst_freq_sd_hz=same.get("inst_freq_sd_hz", np.nan),
+        # The frequency over the clip's frames, summarised as the per-frame readout summarises it.
+        out.update(inst_freq_hz=freq * float(np.median(rate)),
+                   inst_freq_sd_hz=freq * float(np.std(rate)),
                    inst_direction=-1.0 if mode == "tip_to_base" else 1.0,
-                   inst_phase_asym=e["phase_asym"], inst_phase_para=e["phase_para"],
+                   inst_phase_asym=e["phase_asym"],
                    inst_phase_slope=e["phase_slope"], inst_wavelength_px=e["wavelength"])
     return out
 
@@ -367,7 +408,9 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
     p.n_flagellum_keypoints = 5
     if p.mode_switch_rate > 0:
         p.mode_schedule = sl.generate_mode_schedule(p, frames / fps, rng)
-    clean, state = simulate(sl, p, fps, frames, um, traces=opts.centerline)
+    vary = sample_variation(np.random.default_rng(seed + 5)) if opts.vary else Variation()
+    clean, state = simulate(sl, p, fps, frames, um, traces=opts.centerline, vary=vary)
+    state["fps"] = fps
     noisy = degrade(clean, seed, opts.noise, fps)
     state["head_base_px"] = np.hypot(clean.kp_x_1 - clean.kp_x_0,
                                      clean.kp_y_1 - clean.kp_y_0).to_numpy(float)
@@ -397,19 +440,22 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
     length, head_base = state["flagellum_len_px"], state["head_base_px"]
     rows = []
     for i, (lo, hi) in enumerate(clips):
-        mode = active_mode(sl, p, (lo - half) / fps, (hi + half) / fps)
+        mode = active_mode(sl, p, vary.beat_time((lo - half) / fps),
+                           vary.beat_time((hi + half) / fps))
         if mode is None or (opts.fast and mode != "tip_to_base"):
             continue
         freq, lam_um = mode_params(sl, p, mode)
         beating = mode in BEAT_TYPES and mode != "static"
+        rate = float(state["beat_rate"][lo:hi].mean())
         two = getattr(p, f"{mode}_secondary_amplitude", 0.0) if beating else 0.0
         ratio = getattr(p, f"{mode}_secondary_frequency_ratio", 1.0) if beating else 1.0
         row = {"seed": seed, "centre": (lo + hi) // 2, "beat": BEAT_TYPES.get(mode, mode),
-               "freq": freq, "noise": opts.noise,
-               "cycles": freq * window / fps if beating else np.nan,
+               "freq": freq * rate, "noise": opts.noise,
+               "cycles": freq * rate * window / fps if beating else np.nan,
                "wavelength_segments": lam_um * state["ppum"] / (length / 6.0) if beating else np.nan,
                "two_frequencies": bool(two > 0 and ratio != 1.0),
-               "turning": float(np.abs(omega[lo:hi]).mean())}
+               "turning": float(np.abs(omega[lo:hi]).mean()),
+               "warp": vary.warp, "bend": vary.bend, "freq_mod": vary.freq_mod}
         for kind in tracks:
             for column, value in measured[kind][i].items():
                 if column.startswith(("wave_", "inst_")) or column in ts.feature_names() \
@@ -418,6 +464,8 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
         true = {}
         true.update(clip_wave_truth(table, lo, hi, mode, freq))
         true.update(clip_inst_truth(state, lo, hi, mode, freq, fps, exact_series))
+        if row["two_frequencies"]:
+            true["inst_freq_sd_hz"] = np.nan        # two beats at once have no one frequency
         clean_row = measured["clean"][i]
         # The body length is the Head-Base distance, which a bent body makes shorter than its arc.
         body_len = float(head_base[lo:hi].mean())
@@ -427,7 +475,7 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
                                                    float(head_base[c_lo:c_hi].mean()),
                                                    cf.CONTEXT_PREFIX).items()
                      if k in clean_row})
-        true.update(flagellum_len_mean=length, flagellum_len_std=0.0, flagellum_len_cv=0.0)
+        true.update(flagellum_len_mean=length)
         for column, value in true.items():
             if column in FEATURES and kind_of(column) != NONE:
                 row["true:" + column] = value
@@ -440,11 +488,11 @@ def frame_rows(sl, p, state, seed, noisy, clean, cfg, fps, speed, omega) -> pd.D
     n = len(speed)
     out = pd.DataFrame({"seed": seed, "frame": np.arange(n), "swim_speed": speed,
                         "swim_omega": omega})
-    out["beat"] = [BEAT_TYPES.get(sl._get_active_mode_blend(p, i / fps)[0], "blend")
-                   if sl._get_active_mode_blend(p, i / fps)[2] == 0.0 else "blend" for i in range(n)]
+    states = [sl._get_active_mode_blend(p, tb) for tb in state["beat_time"][:n]]
+    out["beat"] = [BEAT_TYPES.get(a, "blend") if blend == 0.0 else "blend" for a, _b, blend in states]
     for kind, track in (("clean", clean), ("noisy", noisy)):
         series = ts.build_series(track, cfg, fps, 0, n)
-        for col in ("body_speed", "body_rotation", "body_turn", "speed", "turn"):
+        for col in ("speed", "body_rotation"):
             out[f"{kind}:{col}"] = series[col].to_numpy(float)
     return out
 
@@ -472,7 +520,7 @@ def simulate_main(args) -> int:
     else:
         cells = [run_cells(job) for job in jobs]
     clips = pd.DataFrame([r for rows, _ in cells for r in rows])
-    for key in ("fps", "pixel_size_um", "centerline", "fast", "turn"):
+    for key in ("fps", "pixel_size_um", "centerline", "fast", "turn", "vary"):
         clips[key] = str(getattr(args, key))
     clips.to_parquet(out / "clips.parquet")
     pd.concat([f for _, f in cells], ignore_index=True).to_parquet(out / "frames.parquet")
@@ -527,8 +575,9 @@ def summarise(clips: pd.DataFrame, real: pd.DataFrame | None, boot: int = 200) -
     real_fps = float(real["_fps"].iloc[0]) if real is not None else fps
     real_um = float(real["_um_per_px"].iloc[0]) if real is not None else um
     sources = [k for k in ("noisy", "clean", "line") if any(c.startswith(k + ":") for c in clips)]
-    features = sorted({c.split(":", 1)[1] for c in clips if c.startswith("true:")} |
-                      {c.split(":", 1)[1] for c in clips if c.startswith("noisy:")})
+    # Only the columns the pipeline still has, so older runs merge as they would now.
+    features = sorted(({c.split(":", 1)[1] for c in clips if c.startswith("true:")} |
+                       {c.split(":", 1)[1] for c in clips if c.startswith("noisy:")}) & FEATURES)
     resolvable = (clips.cycles >= 2.5) & (clips.wavelength_segments >= 2.5)
     rng = np.random.default_rng(0)
     rows = []
@@ -546,6 +595,8 @@ def summarise(clips: pd.DataFrame, real: pd.DataFrame | None, boot: int = 200) -
                          "subset": subset, "clips": int(mask.sum()),
                          "cells": int(d.seed.nunique())}
                 if want is None or not want.notna().any():
+                    if kind == NONE:
+                        entry["test"] = NO_TRUTH
                     rows.append(entry)
                     continue
                 w = want.to_numpy(float)
@@ -559,6 +610,8 @@ def summarise(clips: pd.DataFrame, real: pd.DataFrame | None, boot: int = 200) -
                         continue
                     g = got.to_numpy(float)
                     stats = _stats(g, w, err, feature in LOG)
+                    if source == "noisy" and err != "agree":
+                        stats["range"] = truth_range(g, w, err, feature in LOG)
                     entry.update({f"{source}_{k}": v for k, v in stats.items()})
                     entry[f"{source}_missing"] = float(np.mean(~np.isfinite(g[np.isfinite(w)])))
                 g = d[f"noisy:{feature}"].to_numpy(float) if f"noisy:{feature}" in d else None
@@ -575,6 +628,7 @@ def summarise(clips: pd.DataFrame, real: pd.DataFrame | None, boot: int = 200) -
                         vals = vals[np.isfinite(vals)]
                         if vals.size:
                             entry[f"noisy_{key}_lo"], entry[f"noisy_{key}_hi"] = np.quantile(vals, [0.05, 0.95])
+                entry["test"] = test_of(kind, err, entry.get("noisy_range", np.nan))
                 ref = YARDSTICK.get(feature, feature)
                 if g is not None and err != "agree" and (ref, beat) in spread:
                     both = np.isfinite(g) & np.isfinite(w)
@@ -587,6 +641,9 @@ def summarise(clips: pd.DataFrame, real: pd.DataFrame | None, boot: int = 200) -
                         entry["reliability"] = 1.0 - (sd_err / sd_real) ** 2 if sd_real > 0 else np.nan
                         # The robust spread ignores rare gross errors: count them apart.
                         entry["off"] = float(np.mean(np.abs(e) > sd_real)) if sd_real > 0 else np.nan
+                        # How much of the real spread the simulated truth spans.
+                        span = _robust_sd(w * to_real_units(feature, fps, um, real_fps, real_um))
+                        entry["coverage"] = span / sd_real if sd_real > 0 else np.nan
                 rows.append(entry)
     return pd.DataFrame(rows)
 
@@ -597,6 +654,42 @@ def _cell(value, kind: str, pct: bool = False) -> str:
     if kind == "rel" or pct:
         return f"{value:+.1%}" if not pct else f"{value:.1%}"
     return f"{value:+.3g}"
+
+
+def truth_section(table: pd.DataFrame) -> list[str]:
+    """Every feature sorted by what its truth can say, per beat type with a beat."""
+    if "test" not in table:
+        return []
+    rows = table[table.beat.isin(("fast", "slow"))
+                 & ~table.feature.str.startswith(cf.CONTEXT_PREFIX)]
+    tests = rows.pivot_table(index=["feature", "beat"], columns="subset", values="test",
+                             aggfunc="first")
+    found: dict[str, dict[str, list[str]]] = {}
+    for (feature, beat), r in tests.iterrows():
+        test, res = r.get("all"), r.get("resolvable")
+        if test == ERROR_ONLY and res == TESTED:
+            test, beat = TESTED, f"{beat}, resolvable"
+        if isinstance(test, str):
+            found.setdefault(test, {}).setdefault(feature, []).append(beat)
+
+    def listed(test: str) -> str:
+        items = found.get(test, {})
+        return ", ".join(f if b == ["fast", "slow"] else f"{f} ({'; '.join(b)})"
+                         for f, b in sorted(items.items()))
+
+    lines = ["## What has a truth", "",
+             "Per beat type, judged on the fast and slow clips, or on their resolvable waves "
+             "where marked. Still cells hold every beat value at 0, so their rows show the error "
+             "size only. Context columns follow their own columns.", "",
+             f"- Tested, against a truth independent of the pipeline that the simulator varies at "
+             f"least as much as the error: {listed(TESTED) or '-'}.",
+             f"- Error size only, the truth is independent but the simulator holds it too fixed: "
+             f"{listed(ERROR_ONLY) or '-'}.",
+             f"- Own analysis, the truth is the same analysis of the exact flagellum or the "
+             f"noise-free keypoints, so the row shows what noise does, not whether the value is "
+             f"right: {listed(OWN) or '-'}.",
+             f"- No truth: {listed(NO_TRUTH) or '-'}; what was fed in: {listed(INPUT) or '-'}.", ""]
+    return lines
 
 
 def markdown(table: pd.DataFrame, clips: pd.DataFrame, frames: pd.DataFrame) -> str:
@@ -611,8 +704,13 @@ def markdown(table: pd.DataFrame, clips: pd.DataFrame, frames: pd.DataFrame) -> 
              "error exceeds the real within-behaviour sd. Both put the error in the real clips' "
              "units first, and judge a wave_* column by the real spread of its inst_* counterpart "
              "where there is one. Resolvable: at least 2.5 beat cycles in the spectral window and "
-             "a wavelength of at least 2.5 keypoint spacings.",
+             "a wavelength of at least 2.5 keypoint spacings. Range: the spread of the truth over "
+             "the spread of the error (robust; log scale for relative errors); below "
+             f"{RANGE_TESTED:g} the simulator holds the value too fixed to test it, so the row "
+             "shows the error size only and no CCC. Sim/real: the spread of the truth over the "
+             "real within-behaviour spread.",
              ""]
+    lines += truth_section(table)
     group_of = lambda f: cf.group_of(f) or "other"  # noqa: E731
     for group in ("beat", "waveform", "kinematic", "pose", "context", "other"):
         part = table[table.feature.map(group_of) == group]
@@ -620,17 +718,18 @@ def markdown(table: pd.DataFrame, clips: pd.DataFrame, frames: pd.DataFrame) -> 
             continue
         lines += [f"## {group}", "",
                   "| feature | truth | beat | cells | median true | bias (clean) | p90 [5-95%] | "
-                  "CCC [5-95%] | R | off | missing |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+                  "range | CCC [5-95%] | sim/real | R | off | missing |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in part.itertuples(index=False):
             d = r._asdict()
             beat = r.beat if r.subset == "all" else f"{r.beat}, resolvable"
             if d.get("median_true") is None or not np.isfinite(d.get("median_true", np.nan)):
-                lines.append(f"| {r.feature} | {r.truth} | {beat} | {r.cells} | - | | | | | | |")
+                lines.append(f"| {r.feature} | {r.truth} | {beat} | {r.cells} | - | | | | | | | | |")
                 continue
             if r.error == "agree":
                 lines.append(f"| {r.feature} | {r.truth} | {beat} | {r.cells} | | "
                              f"{_cell(d.get('noisy_right'), '', True)} right "
-                             f"({_cell(d.get('clean_right'), '', True)}) | | | | | "
+                             f"({_cell(d.get('clean_right'), '', True)}) | | | | | | | "
                              f"{_cell(d.get('noisy_missing'), '', True)} |")
                 continue
             p90 = (lambda v: "-" if not np.isfinite(v)
@@ -641,19 +740,23 @@ def markdown(table: pd.DataFrame, clips: pd.DataFrame, frames: pd.DataFrame) -> 
                    if np.isfinite(d.get("noisy_ccc_lo", np.nan)) else "")
             ccc = d.get("noisy_ccc", np.nan)
             rel, off = d.get("reliability", np.nan), d.get("off", np.nan)
+            rng, cover = d.get("noisy_range", np.nan), d.get("coverage", np.nan)
+            only = d.get("test") == ERROR_ONLY
+            shown_ccc = "-" if only or not np.isfinite(ccc) else f"{ccc:.2f} {cci}"
+            shown_rng = ("-" if d.get("test") not in (TESTED, ERROR_ONLY) or not np.isfinite(rng)
+                         else (f"{rng:.2g}" + (" (error only)" if only else "")))
             lines.append(
                 f"| {r.feature} | {r.truth} | {beat} | {r.cells} | {d['median_true']:.3g} | "
                 f"{_cell(d.get('noisy_bias'), r.error)} ({_cell(d.get('clean_bias'), r.error)}) | "
-                f"{p90(d.get('noisy_p90', np.nan))} {ci('noisy_p90')} | "
-                f"{f'{ccc:.2f}' if np.isfinite(ccc) else '-'} {cci} | "
+                f"{p90(d.get('noisy_p90', np.nan))} {ci('noisy_p90')} | {shown_rng} | "
+                f"{shown_ccc} | {f'{cover:.2f}' if np.isfinite(cover) else '-'} | "
                 + (f"{rel:.2f} | {off:.1%} |" if np.isfinite(rel) else "- | - |")
                 + f" {_cell(d.get('noisy_missing'), '', True)} |")
         lines.append("")
     lines += ["## Per-frame rates against the swimming", "",
               "| series | beat | frames | with a value | median abs true | median error | p90 abs | "
               "correlation |", "|---|---|---|---|---|---|---|---|"]
-    for col, truth in (("body_speed", "swim_speed"), ("body_rotation", "swim_omega"),
-                       ("body_turn", "swim_omega"), ("speed", "swim_speed"), ("turn", "swim_omega")):
+    for col, truth in (("speed", "swim_speed"), ("body_rotation", "swim_omega")):
         for beat in ("fast", "slow", "still"):
             f = frames[frames.beat == beat]
             if f.empty:
@@ -723,7 +826,7 @@ def merge_main(args) -> int:
                       ignore_index=True)
     frames = pd.concat([pd.read_parquet(p) for p in sorted(parts.rglob("frames.parquet"))],
                        ignore_index=True)
-    setup = ["noise", "fps", "pixel_size_um", "fast", "turn"]
+    setup = ["noise", "fps", "pixel_size_um", "fast", "turn", "vary"]
     mixed = [c for c in setup if c in clips and clips[c].nunique() > 1]
     if mixed:
         raise SystemExit(f"{parts} mixes configurations ({', '.join(mixed)}); merge each alone")
@@ -761,6 +864,8 @@ def describe(clips: pd.DataFrame) -> str:
         text += f", tip-to-base beats of {lo:g} to {hi:g} Hz only"
     if first.turn != "None":
         text += f", tip-to-base cells turning up to {float(first.turn):g} rad/s"
+    if str(first.get("vary", "False")) != "True":
+        text += ", without the variation"
     return text
 
 
@@ -807,6 +912,8 @@ def main(argv=None) -> int:
     s.add_argument("--turn", type=float, help="tip-to-base turning rates drawn from "
                    "[-TURN, TURN] rad/s (base-to-tip cells turn far less)")
     s.add_argument("--centerline", action="store_true", help="also measure a centerline track")
+    s.add_argument("--vary", action=argparse.BooleanOptionalAction, default=True,
+                   help="vary what the simulator holds fixed (simulate.Variation)")
     s.add_argument("--workers", type=int, default=1)
     m = sub.add_parser("merge", help="build the report from every block under --parts")
     m.add_argument("--parts", required=True)
