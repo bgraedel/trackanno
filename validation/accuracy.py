@@ -2,7 +2,7 @@
 
     uv run python validation/accuracy.py simulate --simulator PATH --out OUT/part_0000 --first-seed 0 --cells 10
     uv run python validation/accuracy.py merge --parts OUT --out OUT/report [--real REAL.parquet]
-    uv run python validation/accuracy.py report real=OUT/report fps50=OUT50/report ... --out page.md
+    uv run python validation/accuracy.py report real=OUT/report fps50=OUT50/report ... --out page.md         [--parts OUT --figures img/accuracy]
 
 ``simulate`` cuts each simulated cell into 0.5 s clips and measures them as the feature table
 does (``clipfeatures.window_features``) on the jittered track and the noise-free track, beside the
@@ -13,7 +13,7 @@ flagellum. Each cell also varies what the simulator holds fixed (``simulate.Vari
 wavelength along the flagellum, a static bend on tip-to-base beats, the beat frequency over time,
 and the turning and speed; ``--no-vary`` turns that off. ``merge`` reads every part under
 ``--parts`` and writes accuracy.csv and accuracy.md; ``report`` puts several merged runs on one
-page.
+page, with scatterplots of the first run's clips (``scatter.py``) when given its parts.
 """
 
 from __future__ import annotations
@@ -392,7 +392,9 @@ def clip_inst_truth(state, lo: int, hi: int, mode: str, freq: float, fps: float,
     return out
 
 
-def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.DataFrame]:
+def measure_cell(sl, cfg, cfg_line, seed: int, opts,
+                 keep: dict | None = None) -> tuple[list[dict], pd.DataFrame]:
+    """One cell's clip rows and per-frame rows; ``keep`` receives its tracks, state and clips."""
     fps, um = float(opts.fps), float(opts.pixel_size_um)
     frames = int(opts.frames) if opts.frames else frames_of(TRACK_S, fps)
     rng = np.random.default_rng(seed)
@@ -409,7 +411,8 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
     if p.mode_switch_rate > 0:
         p.mode_schedule = sl.generate_mode_schedule(p, frames / fps, rng)
     vary = sample_variation(np.random.default_rng(seed + 5)) if opts.vary else Variation()
-    clean, state = simulate(sl, p, fps, frames, um, traces=opts.centerline, vary=vary)
+    clean, state = simulate(sl, p, fps, frames, um, traces=opts.centerline or keep is not None,
+                            vary=vary)
     state["fps"] = fps
     noisy = degrade(clean, seed, opts.noise, fps)
     state["head_base_px"] = np.hypot(clean.kp_x_1 - clean.kp_x_0,
@@ -421,6 +424,7 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
                       else iid_noise(line, CENTERLINE_NOISE_PX, CENTERLINE_NOISE_PX, seed + 2))
         line_noisy = line_noisy[line_noisy.frame.isin(noisy.frame)].reset_index(drop=True)
         tracks["line"] = (line_noisy, cfg_line, um)
+    if keep is None:
         for key in ("flagellum", "body_spine"):
             state.pop(key, None)
 
@@ -430,6 +434,8 @@ def measure_cell(sl, cfg, cfg_line, seed: int, opts) -> tuple[list[dict], pd.Dat
     first_c = int(np.ceil((clip_half + half) / step) * step)
     centres = list(range(first_c, frames - (window - half) - clip_half + 1, step))
     clips = [(c - clip_half, c + clip_half) for c in centres]
+    if keep is not None:
+        keep.update(clean=clean, noisy=noisy, state=state, clips=clips)
     measured = {kind: cf.window_features(track.sort_values("frame"), conf, fps, clips, um_per_px=u)
                 for kind, (track, conf, u) in tracks.items()}
 
@@ -877,7 +883,10 @@ def report_main(args) -> int:
     off = pd.concat({name: pd.read_csv(Path(folder) / "accuracy.csv").set_index(keys)
                      .reindex(columns=["off"])["off"] for name, folder in runs},
                     axis=1).dropna(how="all")
-    lines = [(Path(runs[0][1]) / "accuracy.md").read_text(encoding="utf-8").rstrip(), "",
+    first = (Path(runs[0][1]) / "accuracy.md").read_text(encoding="utf-8").rstrip()
+    if args.parts and args.figures:
+        first = with_figures(first, args, Path(runs[0][1]))
+    lines = [first, "",
              "## Off in every run", "",
              "Share of clips whose error exceeds the real within-behaviour sd, per run:", ""]
     lines += [f"* {name}: {(Path(folder) / 'setup.txt').read_text(encoding='utf-8')}"
@@ -892,6 +901,36 @@ def report_main(args) -> int:
     Path(args.out).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"{len(off)} rows over {len(runs)} runs -> {args.out}")
     return 0
+
+
+def with_figures(page: str, args, report: Path) -> str:
+    """``page`` with a section of scatterplots after the one on what has a truth."""
+    import os
+
+    from scatter import draw
+
+    clips = pd.concat([pd.read_parquet(p) for p in sorted(Path(args.parts).rglob("clips.parquet"))],
+                      ignore_index=True)
+    table = pd.read_csv(report / "accuracy.csv")
+    out = Path(args.out).parent
+    drawn = draw(clips, table, out / args.figures, AGREE)
+    setup = (report / "setup.txt").read_text(encoding="utf-8").strip()
+    about = (f"Each point is a clip of the first run ({setup}): the value measured with the "
+             "noise against the truth, coloured by beat. The grey line is equality. Only columns "
+             "with a tested truth are drawn; directions and flags are scored as a share right in "
+             "the tables. \"no test\" names the beats a panel does not test, \"outside\" the "
+             "share of clips beyond its axes. Movies of example cells are on the "
+             "[measurements](measurements.md#against-the-simulator) page.")
+    lines = ["## Measured against true", "", about, ""]
+    for title, path in drawn:
+        link = Path(os.path.relpath(path, out)).as_posix()
+        lines += [f"### {title}", "", f"![{title}]({link})", ""]
+    section = "\n".join(lines).rstrip()
+    head, sep, rest = page.partition("\n## What has a truth")
+    if not sep:
+        return f"{page}\n\n{section}"
+    body, nxt, tail = rest.partition("\n## ")
+    return f"{head}{sep}{body.rstrip()}\n\n{section}\n{nxt}{tail}"
 
 
 def main(argv=None) -> int:
@@ -924,6 +963,9 @@ def main(argv=None) -> int:
     r.add_argument("runs", nargs="+", metavar="NAME=FOLDER",
                    help="merged runs; the first is shown in full")
     r.add_argument("--out", required=True)
+    r.add_argument("--parts", help="the first run's simulated blocks, for its scatterplots")
+    r.add_argument("--figures", default="img/accuracy",
+                   help="folder for the scatterplots, relative to the page")
     args = ap.parse_args(argv)
     return {"simulate": simulate_main, "merge": merge_main, "report": report_main}[args.command](args)
 

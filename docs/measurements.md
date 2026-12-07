@@ -222,6 +222,21 @@ its `report` command puts the runs on one page: [accuracy.md](accuracy.md) has e
     uv run python validation/real_table.py --config PROJECT/config.yaml --out REAL.parquet
     uv run python validation/accuracy.py merge --parts OUT --out OUT/report --real REAL.parquet
 
+The movies show one 0.5 s clip of a simulated cell per setup, 10 times slower. Grey is the true
+outline and flagellum, open circles the true keypoints, and orange the keypoints with the noise,
+from which every column is measured. Beside each are the clip's values, measured and true. Each
+is the typical clip of its run, with the median error among all its clips of that beat: the
+frequency error on resolvable waves, the speed error without a beat, the net rotation error for
+the turning cell (among those turning at least 1 rad/s). `validation/movies.py` draws them. A
+cell without a beat still reads a frequency from the noise; `inst_uncertain` marks 90% of such
+clips, though not this one.
+
+![tip-to-base beat, measured noise](img/simulated/tip_to_base.gif)
+![base-to-tip beat, measured noise](img/simulated/base_to_tip.gif)
+![no beat, measured noise](img/simulated/still.gif)
+![the tip-to-base cell with white noise](img/simulated/white_noise.gif)
+![turning tip-to-base cell, measured noise](img/simulated/turning.gif)
+
 * **Truth.** Frequency, direction and length are the simulator's parameters. Amplitude, phase,
   wavelength and static shape come from its exact tangent angle, unsmoothed: a least-squares
   sinusoid at the true frequency, on the beat's own clock, at each point of the first 0.9 of the
@@ -283,6 +298,7 @@ error where a column reads off-centre):
 | `inst_amp_para`, `inst_curvature_mean` | 28% off | 19 to 35% off | no |
 | `speed_*`, `net_displacement`, `path_length`, `radius_gyration` | 0.6 to 7.3 px or px/s, 0% off | 0.3 to 5.8, 0% off | yes, for moving cells |
 | `body_rotation_speed`, `straightness` | 0.13 rad/s, 0.06, 0% off | 0.27 rad/s, 0.13, 0% off | yes |
+| `body_net_rotation_speed` | 0.19 rad/s | 0.20 rad/s | yes, for steady turning |
 | `body_len_mean`, `flagellum_len_mean`, `wave_length_px` | 1.0%, 7.8%, 13% | 1.0%, 13%, 23% | yes |
 
 Still cells read the noise: `speed_mean` 4.5 px/s, `inst_angle_sd` 0.15 rad and
@@ -348,7 +364,7 @@ Under other conditions (see [accuracy.md](accuracy.md) for every column):
 * **Fast beats.** Tip-to-base beats of 24 to 40 Hz read as well as slower ones: `inst_freq_hz`
   p90 2.1%, 2% off; `wave_freq_hz` 13% off.
 * **Turning.** For cells turning at up to 13 rad/s, `body_rotation_speed` is within 0.11 rad/s
-  (p90).
+  and `body_net_rotation_speed` within 0.21 rad/s (p90).
 * **White noise.** White noise of 0.3 and 0.6 px, though smaller, has power at the beat
   frequency: slow-beat `inst_freq_hz` p90 rises from 41% to 246% (14% off).
 * **Centerline.** A 129-node centerline with the same noise (assumed: no centerline model's error
