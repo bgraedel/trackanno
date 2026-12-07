@@ -107,6 +107,8 @@ class AnnotationWidget(QWidget):
         self._served: dict[str, dict] = {}
 
         self.metrics_window = None
+        # Clips in the queue before the metrics window's feature conditions.
+        self._before_conditions = 0
         # The column plotted under the clip in place of the kymograph, and each movie's tracks.
         self.series_column = ""
         self._series_sources: dict = {}
@@ -156,6 +158,13 @@ class AnnotationWidget(QWidget):
         self.movie_combo.setMinimumContentsLength(12)
         self.movie_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.movie_combo.currentIndexChanged.connect(lambda _: self._apply_filters())
+
+        # The feature conditions set in the metrics window; hidden without any.
+        self.conditions_button = QPushButton("")
+        self.conditions_button.setProperty("accent", "true")
+        self.conditions_button.setFocusPolicy(Qt.NoFocus)
+        self.conditions_button.setVisible(False)
+        self.conditions_button.clicked.connect(self._show_conditions)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("annotate", "annotate")
@@ -213,6 +222,7 @@ class AnnotationWidget(QWidget):
         top.addSpacing(12)
         top.addWidget(QLabel("movie"))
         top.addWidget(self.movie_combo, 1)
+        top.addWidget(self.conditions_button)
         top.addSpacing(12)
         top.addWidget(self.show_button)
         top.addSpacing(12)
@@ -414,6 +424,11 @@ class AnnotationWidget(QWidget):
             mask &= manifest["movie_id"] == movie_id
         if self.reviewing:
             mask &= manifest["clip_id"].isin(self.annotations.done_ids)
+        self._before_conditions = int(mask.sum())
+        allowed = self._condition_ids()
+        if allowed is not None:
+            mask &= manifest["clip_id"].astype(str).isin(allowed)
+        self._sync_conditions(int(mask.sum()))
 
         # Filter the once-shuffled manifest, so the order is stable across filters.
         selected = set(manifest.index[mask].tolist())
@@ -461,6 +476,8 @@ class AnnotationWidget(QWidget):
 
     def _empty_reason(self) -> str:
         """Why the current filter shows nothing."""
+        if self._before_conditions and self._conditions():
+            return "no clip meets the feature conditions"
         if not self.reviewing:
             return "no clips match the current filter"
         if self.annotations.done_ids:
@@ -746,7 +763,7 @@ class AnnotationWidget(QWidget):
 
     # ------------------------------------------------------------ labelling -- #
     def _on_category_changed(self) -> None:
-        if self._suppress_advance:
+        if self._suppress_advance or not self.order:
             return
         values = self.categories.values()
         changed_single = [
@@ -1154,6 +1171,7 @@ class AnnotationWidget(QWidget):
             self.metrics_window = MetricsWindow(self.cfg, self)
             self.metrics_window.closed.connect(lambda: self.metrics_box.setChecked(False))
             self.metrics_window.series_picked.connect(self.pick_series)
+            self.metrics_window.conditions.changed.connect(self._on_conditions_changed)
         self._sync_metrics()
         self.metrics_window.open()
 
@@ -1263,6 +1281,46 @@ class AnnotationWidget(QWidget):
             return
         self.series_view.set_plot(column, curve=curve, power=power, clip_value=value)
         self.series_view.set_frame(self.viewer.frame)
+
+    # ------------------------------------- the feature conditions on the queue -- #
+    def _conditions(self) -> list:
+        """The metrics window's conditions on the feature table."""
+        return [] if self.metrics_window is None else self.metrics_window.conditions.conditions
+
+    def _condition_ids(self) -> set[str] | None:
+        """The clips that meet every condition, or None without conditions."""
+        return None if self.metrics_window is None else self.metrics_window.queue_ids()
+
+    def _sync_conditions(self, n: int) -> None:
+        """Show the conditions in the top bar, and how many clips meet them."""
+        labels = [c.label for c in self._conditions()]
+        self.conditions_button.setVisible(bool(labels))
+        if not labels:
+            return
+        self.conditions_button.setText(
+            f"where {labels[0]}" if len(labels) == 1 else f"where {len(labels)} conditions")
+        self.conditions_button.setToolTip("\n".join([
+            "Only clips with", *labels, "",
+            f"{n} of {self._before_conditions} clips. Click to edit them."]))
+        self.metrics_window.conditions.set_count(n, self._before_conditions)
+
+    def _show_conditions(self) -> None:
+        if self.metrics_box.isChecked() and self.metrics_window is not None:
+            self.metrics_window.open()
+        else:
+            self.metrics_box.setChecked(True)
+
+    def _on_conditions_changed(self) -> None:
+        self._apply_filters()
+        if not self._conditions():
+            message = "feature conditions cleared"
+        elif len(self.order) == 1:
+            message = "1 clip meets the feature conditions"
+        elif self.order:
+            message = f"{len(self.order)} clips meet the feature conditions"
+        else:
+            message = self._empty_reason()
+        self._status(message, 6000)
 
     def hideEvent(self, event):  # noqa: N802 (Qt naming)
         if self.metrics_window is not None and not event.spontaneous():

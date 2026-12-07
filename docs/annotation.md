@@ -90,7 +90,7 @@ measured and the panel says "sign not determined". `raw` never flips.
 ## The metrics window
 
 `m` opens a window beside the annotation page that follows the clip on screen. It lists
-every column of the clip's row in the feature table, with a filter. The table is the current
+every column of the clip's row in the feature table, with a filter on the name. The table is the current
 `work/clip_features.parquet`, written when the model is trained on the Model page and read
 again when a retrain rewrites it. Without one the window says so, and the list holds only the
 columns with a per-frame curve, without values, so the curves still open. Hovering a row says
@@ -112,6 +112,26 @@ scale and log power as colour (inferno, black to pale yellow) over its range ins
 cone of influence. The white line is `inst_freq_hz`. Below the thin line the power is
 grey: that area is outside the cone of influence, where the wavelet reaches past the
 ends of the track or a gap and is not trusted.
+
+### Filtering the queue by a value
+
+Right-clicking a row offers to show only the clips at or above, or at or below, the clip's
+value, and equal to it when the value is a whole number such as `wave_direction` or
+`inst_uncertain`. On a clip without a row the offer starts from the column's median. The
+condition goes to the list at the top of the window:
+
+* the comparison button cycles `>=`, `<=`, `==`;
+* the value is typed in its box; `Enter` applies it, `Esc` puts it back, and either
+  returns the keys to the annotation page;
+* `x` removes the condition, **clear all** removes every one.
+
+The queue then holds only the clips that meet every condition, in both modes and within
+the movie combo's choice; two conditions on one column make a range, such as
+`speed_mean >= 5` and `speed_mean <= 20`. A clip without a row in the feature table, or
+with no value in the column, fails. The window says how many clips meet them; when none
+does, the counter in the bottom bar says so. While any condition is set, a button beside
+the movie combo shows them (**where ...**) and opens the window. The conditions are kept
+for the session, not saved. Without a feature table no condition can be added.
 
 ## Modes
 
@@ -139,7 +159,8 @@ point or change `selected_by`.
 ## Clip order
 
 The annotate queue is a seeded shuffle of all clips (`ui.shuffle`), filtered by
-the **movie** combo. On start it opens at the first unannotated clip.
+the **movie** combo and by any [conditions on a value](#filtering-the-queue-by-a-value)
+set in the metrics window. On start it opens at the first unannotated clip.
 
 `suggest.select_rule: "margin"` (quote it: unquoted `off` is a YAML boolean)
 moves the clips the model is least sure about (smallest gap between the top two

@@ -60,6 +60,7 @@ trackanno prepare --self-test --tile 320 --movies <id>
 | `gui/review/` | the Review page: prediction reader, bout lanes, footage decoder |
 | `gui/app.py` | the annotation screen |
 | `gui/metrics.py`, `gui/series.py` | the metrics window and the plot under the clip |
+| `gui/clipfilter.py` | conditions on the feature table that narrow the queue |
 | `gui/configform.py` | the Configure form, category and keypoint editors |
 | `gui/viewprefs.py` | per-user view toggles in QSettings |
 | `gui/` (other) | viewer, kymograph panel, distribution chart, task panel, prefetch, theme |

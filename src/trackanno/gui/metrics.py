@@ -8,7 +8,7 @@ import math
 from qtpy.QtCore import QEvent, Qt, QTimer, Signal
 from qtpy.QtGui import QBrush, QColor, QIcon
 from qtpy.QtWidgets import (
-    QAbstractItemView, QHeaderView, QLabel, QLineEdit, QTableWidget, QTableWidgetItem,
+    QAbstractItemView, QHeaderView, QLabel, QLineEdit, QMenu, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -17,6 +17,9 @@ from ..measure.clipfeatures import (
 )
 from ..measure.clipseries import has_series, series_columns
 from ..measure.glossary import describe
+from .clipfilter import (
+    NO_TABLE_TIP, Condition, ConditionPanel, matching_ids, offered_ops, starting_value,
+)
 from .series import curve_icon
 from .theme import tokens
 
@@ -94,12 +97,19 @@ class MetricsWindow(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_menu)
+
+        # Conditions on these values that narrow the annotation queue.
+        self.conditions = ConditionPanel()
+        self.conditions.done.connect(lambda: QTimer.singleShot(0, self.give_focus_back))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
         layout.addWidget(self.clip_label)
         layout.addWidget(self.message)
+        layout.addWidget(self.conditions)
         layout.addWidget(self.filter)
         layout.addWidget(self.table, 1)
 
@@ -115,7 +125,7 @@ class MetricsWindow(QWidget):
                     Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
                 self.give_focus_back()
                 return True
-        elif kind == QEvent.MouseButtonRelease:
+        elif kind == QEvent.MouseButtonRelease and event.button() != Qt.RightButton:
             QTimer.singleShot(0, self.give_focus_back)
         return super().eventFilter(obj, event)
 
@@ -208,6 +218,7 @@ class MetricsWindow(QWidget):
         self.message.setText(NO_TABLE if self._features is None else
                              NO_ROW if row is None else "")
         self.message.setVisible(bool(self.message.text()))
+        self.conditions.set_available(self._features is not None)
         if self._table_clip != self.clip_id:
             self._fill_table(row)
             self._table_clip = self.clip_id
@@ -253,3 +264,44 @@ class MetricsWindow(QWidget):
         """``{column: value}`` as the table shows them."""
         return {self.table.item(i, 0).text(): self.table.item(i, 1).text()
                 for i in range(self.table.rowCount())}
+
+    # -- conditions that narrow the queue ------------------------------------ #
+    def condition_menu(self, column: str) -> QMenu:
+        """The menu that adds a condition on ``column``, starting from the clip's value."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        features = self._features
+        values = None
+        if features is not None and column in features.columns:
+            values = features[column]
+        clip_value = self.value(column)
+        start = starting_value(clip_value, values)
+        reason = (NO_TABLE_TIP if features is None else
+                  "This column has no values to filter by." if not math.isfinite(start) else "")
+        if reason:
+            action = menu.addAction(f"filter the queue by {column}")
+            action.setEnabled(False)
+            action.setToolTip(reason)
+            return menu
+        note = "" if math.isfinite(clip_value) else " (median)"
+        for op in offered_ops(start):
+            condition = Condition(column, op, start)
+            action = menu.addAction(f"only clips with {condition.label}{note}")
+            action.triggered.connect(lambda _=False, c=condition: self.conditions.add(c))
+        return menu
+
+    def _on_table_menu(self, pos) -> None:
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        menu = self.condition_menu(self.table.item(item.row(), 0).text())
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        self.give_focus_back()
+
+    def queue_ids(self) -> set[str] | None:
+        """The clips that meet every condition, or None without conditions."""
+        if not self.conditions.conditions:
+            return None
+        self._load()
+        return matching_ids(self._features, self.conditions.conditions)
