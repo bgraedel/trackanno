@@ -144,9 +144,10 @@ def _menu(app, metrics, column: str, pick: int | None = None) -> list[str]:
 
     def answer() -> None:
         menu = QApplication.activePopupWidget()
-        seen.extend(a.text() for a in menu.actions())
+        actions = [a for a in menu.actions() if not a.isSeparator()]
+        seen.extend(a.text() for a in actions)
         if pick is not None:
-            menu.actions()[pick].trigger()
+            actions[pick].trigger()
         menu.close()
 
     QTimer.singleShot(0, answer)
@@ -163,8 +164,9 @@ def _op_button(panel, index: int):
 
 
 def test_a_condition_from_the_menu_narrows_the_queue(app, window, metrics, ids) -> None:
-    entries = _menu(app, metrics, "inst_freq_hz", pick=0)
-    assert entries == ["only clips with inst_freq_hz >= 9.1", "only clips with inst_freq_hz <= 9.1"]
+    entries = _menu(app, metrics, "inst_freq_hz", pick=1)
+    assert entries == ["pin to top", "only clips with inst_freq_hz >= 9.1",
+                       "only clips with inst_freq_hz <= 9.1"]
     assert _queue(window) == {ids[0], ids[1]}, "NaN and no row fail"
     assert _clip_id(window) == ids[0], "the clip on screen meets it and stays"
     assert window.conditions_button.isVisible()
@@ -287,6 +289,7 @@ def test_a_clip_without_a_row_starts_from_the_median(app, window, metrics, ids) 
     app.processEvents()
     assert metrics.clip_id == ids[3]
     assert _menu(app, metrics, "speed_mean") == [
+        "pin to top",
         "only clips with speed_mean >= 12 (median)",
         "only clips with speed_mean <= 12 (median)",
         "only clips with speed_mean == 12 (median)",

@@ -6,7 +6,7 @@ import html
 import math
 
 from qtpy.QtCore import QEvent, Qt, QTimer, Signal
-from qtpy.QtGui import QBrush, QColor, QIcon
+from qtpy.QtGui import QAction, QBrush, QColor, QIcon
 from qtpy.QtWidgets import (
     QAbstractItemView, QHeaderView, QLabel, QLineEdit, QMenu, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
@@ -22,6 +22,7 @@ from .clipfilter import (
 )
 from .series import curve_icon
 from .theme import tokens
+from .viewprefs import load_pins, save_pins
 
 __all__ = ["MetricsWindow"]
 
@@ -29,6 +30,7 @@ NO_TABLE = ("No current feature table: train the model on the Model page to comp
             "The per-frame curves still open.")
 NO_ROW = "This clip has no row in the feature table. The per-frame curves still open."
 CURVE_TIP = "Click to plot it per frame under the clip; click again to go back."
+UNPIN_TIP = "Unpin"
 
 
 def _tooltip(*paragraphs: str) -> str:
@@ -75,6 +77,7 @@ class MetricsWindow(QWidget):
         self.clip_id = ""
         self._table_clip = None
         self.picked = ""
+        self._pins: list[str] = load_pins()
 
         self.clip_label = QLabel("")
         self.clip_label.setStyleSheet("font-family:Consolas,monospace;")
@@ -88,17 +91,21 @@ class MetricsWindow(QWidget):
         self.filter.setFocusPolicy(Qt.ClickFocus)
         self.filter.textChanged.connect(self._apply_filter)
         self.filter.installEventFilter(self)
-        self.table = QTableWidget(0, 2)
+        self.table = self._metric_table(2)
         self.table.setHorizontalHeaderLabels(["column", "value"])
-        self.table.verticalHeader().hide()
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionMode(QAbstractItemView.NoSelection)
-        self.table.setFocusPolicy(Qt.NoFocus)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.cellClicked.connect(self._on_cell_clicked)
-        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._on_table_menu)
+        self.table.customContextMenuRequested.connect(
+            lambda pos: self._on_table_menu(self.table, pos))
+
+        # Columns the user keeps at the top, whatever the filter.
+        self.pinned_title = QLabel("pinned")
+        self.pinned_title.setProperty("role", "muted")
+        self.pinned_table = self._metric_table(3)
+        self.pinned_table.horizontalHeader().hide()
+        self.pinned_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.pinned_table.cellClicked.connect(self._on_pinned_clicked)
+        self.pinned_table.customContextMenuRequested.connect(
+            lambda pos: self._on_table_menu(self.pinned_table, pos))
 
         # Conditions on these values that narrow the annotation queue.
         self.conditions = ConditionPanel()
@@ -109,6 +116,8 @@ class MetricsWindow(QWidget):
         layout.setSpacing(8)
         layout.addWidget(self.clip_label)
         layout.addWidget(self.message)
+        layout.addWidget(self.pinned_title)
+        layout.addWidget(self.pinned_table)
         layout.addWidget(self.conditions)
         layout.addWidget(self.filter)
         layout.addWidget(self.table, 1)
@@ -116,6 +125,18 @@ class MetricsWindow(QWidget):
         for widget in [self, *self.findChildren(QWidget)]:
             if widget is not self.filter:
                 widget.installEventFilter(self)
+
+    @staticmethod
+    def _metric_table(columns: int) -> QTableWidget:
+        table = QTableWidget(0, columns)
+        table.verticalHeader().hide()
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.setFocusPolicy(Qt.NoFocus)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        table.setContextMenuPolicy(Qt.CustomContextMenu)
+        return table
 
     # -- focus -------------------------------------------------------------- #
     def eventFilter(self, obj, event):  # noqa: N802 (Qt naming)
@@ -201,14 +222,22 @@ class MetricsWindow(QWidget):
         """Highlight the row of the column plotted under the clip."""
         self.picked = column
         soft = tokens()["accent_soft"]
-        for i in range(self.table.rowCount()):
-            brush = QBrush(QColor(soft)) if self.table.item(i, 0).text() == column else QBrush()
-            for j in range(2):
-                self.table.item(i, j).setBackground(brush)
+        for table in (self.pinned_table, self.table):
+            for i in range(table.rowCount()):
+                brush = QBrush(QColor(soft)) if table.item(i, 0).text() == column else QBrush()
+                for j in range(table.columnCount()):
+                    table.item(i, j).setBackground(brush)
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         column = self.table.item(row, 0).text()
         if has_series(self.cfg, column):
+            self.pick(column)
+
+    def _on_pinned_clicked(self, row: int, col: int) -> None:
+        column = self.pinned_table.item(row, 0).text()
+        if col == 2:
+            self.unpin(column)
+        elif has_series(self.cfg, column):
             self.pick(column)
 
     def _refresh(self) -> None:
@@ -228,7 +257,25 @@ class MetricsWindow(QWidget):
             items = [(c, math.nan) for c in series_columns(self.cfg)]
         else:
             items = [(c, row[c]) for c in row.index if c not in META_COLUMNS]
-        self.table.setRowCount(len(items))
+        values = {str(c): v for c, v in items}
+        pinned = [(c, values.get(c, math.nan)) for c in self._pins]
+        self._fill_rows(self.pinned_table, pinned)
+        for i in range(len(pinned)):
+            unpin = QTableWidgetItem("×")
+            unpin.setToolTip(UNPIN_TIP)
+            unpin.setTextAlignment(Qt.AlignCenter)
+            self.pinned_table.setItem(i, 2, unpin)
+        self.pinned_title.setVisible(bool(pinned))
+        self.pinned_table.setVisible(bool(pinned))
+        table = self.pinned_table
+        table.setFixedHeight(2 * table.frameWidth()
+                             + sum(table.rowHeight(i) for i in range(len(pinned))))
+        self._fill_rows(self.table, [(c, v) for c, v in items if str(c) not in self._pins])
+        self._apply_filter(self.filter.text())
+        self.set_picked(self.picked)
+
+    def _fill_rows(self, table: QTableWidget, items: list) -> None:
+        table.setRowCount(len(items))
         icon = QIcon(curve_icon(tokens()["muted"]))
         for i, (column, value) in enumerate(items):
             number = _number(value)
@@ -243,10 +290,8 @@ class MetricsWindow(QWidget):
             cell.setToolTip(tip)
             if curve:
                 name.setIcon(icon)
-            self.table.setItem(i, 0, name)
-            self.table.setItem(i, 1, cell)
-        self._apply_filter(self.filter.text())
-        self.set_picked(self.picked)
+            table.setItem(i, 0, name)
+            table.setItem(i, 1, cell)
 
     def _context_frames(self) -> int:
         try:
@@ -261,9 +306,29 @@ class MetricsWindow(QWidget):
             self.table.setRowHidden(i, bool(needle) and needle not in name)
 
     def metric_rows(self) -> dict[str, str]:
-        """``{column: value}`` as the table shows them."""
-        return {self.table.item(i, 0).text(): self.table.item(i, 1).text()
-                for i in range(self.table.rowCount())}
+        """``{column: value}`` as the pinned rows and the table show them."""
+        return {t.item(i, 0).text(): t.item(i, 1).text()
+                for t in (self.pinned_table, self.table) for i in range(t.rowCount())}
+
+    def pinned(self) -> list[str]:
+        """The pinned columns, top first."""
+        return list(self._pins)
+
+    # -- pinned columns ------------------------------------------------------ #
+    def pin(self, column: str) -> None:
+        """Keep ``column`` at the top of the list, for this user."""
+        if column not in self._pins:
+            self._set_pins([*self._pins, column])
+
+    def unpin(self, column: str) -> None:
+        if column in self._pins:
+            self._set_pins([c for c in self._pins if c != column])
+
+    def _set_pins(self, columns: list[str]) -> None:
+        self._pins = list(columns)
+        save_pins(self._pins)
+        self._fill_table(self._row())
+        self._table_clip = self.clip_id
 
     # -- conditions that narrow the queue ------------------------------------ #
     def condition_menu(self, column: str) -> QMenu:
@@ -290,12 +355,26 @@ class MetricsWindow(QWidget):
             action.triggered.connect(lambda _=False, c=condition: self.conditions.add(c))
         return menu
 
-    def _on_table_menu(self, pos) -> None:
-        item = self.table.itemAt(pos)
+    def row_menu(self, column: str) -> QMenu:
+        """The right-click menu of ``column``'s row: pin or unpin, then the conditions."""
+        menu = self.condition_menu(column)
+        first = menu.actions()[0]
+        if column in self._pins:
+            pin = QAction("unpin", menu)
+            pin.triggered.connect(lambda: self.unpin(column))
+        else:
+            pin = QAction("pin to top", menu)
+            pin.triggered.connect(lambda: self.pin(column))
+        menu.insertAction(first, pin)
+        menu.insertSeparator(first)
+        return menu
+
+    def _on_table_menu(self, table: QTableWidget, pos) -> None:
+        item = table.itemAt(pos)
         if item is None:
             return
-        menu = self.condition_menu(self.table.item(item.row(), 0).text())
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu = self.row_menu(table.item(item.row(), 0).text())
+        menu.exec(table.viewport().mapToGlobal(pos))
         menu.deleteLater()
         self.give_focus_back()
 

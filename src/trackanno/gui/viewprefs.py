@@ -6,7 +6,7 @@ from typing import Any
 
 from ..config import VIEW_SETTINGS
 
-__all__ = ["load_view", "save_view"]
+__all__ = ["load_pins", "load_view", "save_pins", "save_view"]
 
 VIEW_FILE = "view.ini"
 
@@ -46,4 +46,19 @@ def save_view(**values) -> None:
     store = _store()
     for key, value in values.items():
         store.setValue(f"view/{key}", value)
+    store.sync()
+
+
+def load_pins() -> list[str]:
+    """The metrics window's pinned columns, top first."""
+    raw = _store().value("metrics/pinned", "")
+    if isinstance(raw, (list, tuple)):
+        raw = ",".join(map(str, raw))
+    return [c for c in str(raw or "").split(",") if c]
+
+
+def save_pins(columns: list[str]) -> None:
+    """Remember the pinned columns for this user."""
+    store = _store()
+    store.setValue("metrics/pinned", ",".join(columns))
     store.sync()

@@ -304,3 +304,52 @@ def test_a_category_key_takes_a_navigation_key(tmp_path) -> None:
     assert cfg.keys["metrics"] == []
     assert cfg.categories[0].options[0].key == "m"
     assert cfg.keys["frame_next"] == ["."], "other bindings stay"
+
+def test_a_pinned_column_stays_at_the_top_for_this_user(
+        app, window, monkeypatch, tmp_path) -> None:
+    from qtpy.QtCore import Qt
+    from qtpy.QtTest import QTest
+
+    from trackanno.gui.metrics import MetricsWindow
+    from trackanno.gui.viewprefs import load_pins
+
+    monkeypatch.setenv("TRACKANNO_STATE_DIR", str(tmp_path / "state"))
+    table = _feature_table(_clip_id(window))
+    monkeypatch.setattr("trackanno.gui.metrics.cached_clip_features", lambda cfg: table)
+    window.metrics_box.setChecked(True)
+    app.processEvents()
+    metrics = window.metrics_window
+    assert metrics.pinned() == [] and not metrics.pinned_table.isVisible()
+
+    menu = metrics.row_menu("straightness")
+    assert menu.actions()[0].text() == "pin to top" and menu.actions()[1].isSeparator()
+    menu.actions()[0].trigger()
+    metrics.pin("speed_mean")
+    assert metrics.pinned() == ["straightness", "speed_mean"] == load_pins()
+    pinned = metrics.pinned_table
+    assert pinned.isVisible() and metrics.pinned_title.isVisible()
+    assert [pinned.item(i, 0).text() for i in range(pinned.rowCount())] == \
+        ["straightness", "speed_mean"]
+    assert pinned.item(0, 1).text() == "0.93", "with the clip's value"
+    names = [metrics.table.item(i, 0).text() for i in range(metrics.table.rowCount())]
+    assert "straightness" not in names and "wave_freq_hz" in names
+    assert metrics.metric_rows()["straightness"] == "0.93"
+    metrics.filter.setText("wave_")
+    assert pinned.rowCount() == 2 and not pinned.isRowHidden(0), "the filter leaves them"
+    assert MetricsWindow(window.cfg, window).pinned() == ["straightness", "speed_mean"], \
+        "kept for the next window"
+
+    window.next_clip()
+    app.processEvents()
+    assert [pinned.item(i, 1).text() for i in range(2)] == ["-", "-"], "it follows the clip"
+    assert metrics.row_menu("straightness").actions()[0].text() == "unpin"
+    point = pinned.visualItemRect(pinned.item(0, 2)).center()
+    QTest.mouseClick(pinned.viewport(), Qt.LeftButton, Qt.NoModifier, point)
+    app.processEvents()
+    assert metrics.pinned() == ["speed_mean"] == load_pins()
+    _click = pinned.visualItemRect(pinned.item(0, 0)).center()
+    QTest.mouseClick(pinned.viewport(), Qt.LeftButton, Qt.NoModifier, _click)
+    app.processEvents()
+    assert metrics.picked == "speed_mean", "a pinned row plots its curve"
+    metrics.unpin("speed_mean")
+    assert not pinned.isVisible() and load_pins() == []

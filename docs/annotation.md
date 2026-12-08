@@ -133,6 +133,12 @@ does, the counter in the bottom bar says so. While any condition is set, a butto
 the movie combo shows them (**where ...**) and opens the window. The conditions are kept
 for the session, not saved. Without a feature table no condition can be added.
 
+### Pinning a column
+
+Right-clicking a row also offers **pin to top**. Pinned columns stay above the list in the
+order they were pinned, whatever the filter, and are kept per user in `view.ini`. A pinned
+column the clip has no value for shows `-`. `×` or **unpin** in the same menu removes it.
+
 ## Modes
 
 The **mode** combo switches between two queues with the same keys and widgets.
