@@ -195,6 +195,10 @@ class MetricsWindow(QWidget):
             table = table.assign(clip_id=table["clip_id"].astype(str))
             self._features = table.drop_duplicates("clip_id", keep="last").set_index("clip_id")
 
+    def set_movie_shown(self, shown: bool) -> None:
+        """Show the clip id, which names the movie."""
+        self.clip_label.setVisible(shown)
+
     def set_clip(self, clip_id: str) -> None:
         """The clip on screen."""
         self.clip_id = str(clip_id)

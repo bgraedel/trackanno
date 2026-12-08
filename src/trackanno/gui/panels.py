@@ -178,6 +178,8 @@ class MetadataPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._values: dict[str, QLabel] = {}
+        self._movie = "-"
+        self._movie_shown = True
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setVerticalSpacing(2)
@@ -192,8 +194,14 @@ class MetadataPanel(QWidget):
             grid.addWidget(value, row, 1)
             self._values[field] = value
 
+    def set_movie_shown(self, shown: bool) -> None:
+        """Show the movie name, or "hidden" to judge clips blind to it."""
+        self._movie_shown = shown
+        self._values["movie"].setText(self._movie if shown else "hidden")
+
     def update_from(self, meta, origins=None) -> None:
-        self._values["movie"].setText(str(meta["movie_id"]))
+        self._movie = str(meta["movie_id"])
+        self.set_movie_shown(self._movie_shown)
         self._values["track"].setText(f"track {int(meta['track_id'])}")
         self._values["frames"].setText(f"{int(meta['f_start'])} - {int(meta['f_end']) - 1}")
         scale = float(meta["scale"])

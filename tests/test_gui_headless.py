@@ -350,6 +350,31 @@ def test_the_contrast_bar_hides_and_is_remembered(app, window) -> None:
     assert window.contrast.isVisible() and load_view()["show_contrast"] is True
 
 
+def test_the_movie_name_hides_everywhere_and_is_remembered(app, cfg, window,
+                                                          monkeypatch) -> None:
+    from trackanno.gui.viewprefs import load_view
+
+    monkeypatch.setattr("trackanno.gui.metrics.cached_clip_features", lambda cfg: None)
+    window.metrics_box.setChecked(True)
+    app.processEvents()
+    shown = window.metadata._values["movie"]
+    movie = str(window.store.meta(window.order[window.position])["movie_id"])
+    assert shown.text() == movie and window.metrics_window.clip_label.isVisible()
+
+    window.movie_box.setChecked(False)
+    group = cfg.categories[0]
+    window.categories.toggle(group.name, group.options[0].name)     # labels and advances
+    window._undo()
+    app.processEvents()
+    assert shown.text() == "hidden" and load_view()["show_movie"] is False
+    assert not window.metrics_window.clip_label.isVisible()
+    assert window.messages and not [m for m in window.messages if movie in m]
+
+    window.movie_box.setChecked(True)
+    app.processEvents()
+    assert shown.text() == movie and window.metrics_window.clip_label.isVisible()
+
+
 def test_painting_keeps_up_with_playback(app, window) -> None:
     from qtpy.QtGui import QPixmap
 

@@ -37,6 +37,8 @@ The **show** menu in the top bar holds the display toggles:
 * **keypoints** draws the pose skeleton (pose projects only);
 * **contrast bar** shows the [contrast](#contrast) bar under the clip;
 * **kymograph** shows the [curvature kymograph](#curvature-kymograph) (pose projects only);
+* **movie name** names the source movie in the side panel and the metrics window;
+  untick it to judge clips blind to their movie;
 * **metrics window** (`m`) opens the [metrics window](#the-metrics-window).
 
 **view (s)** switches between two display transforms of the same cached pixels:
@@ -68,7 +70,7 @@ mapping for all frames, so the contrast set here does not flicker and clips
 almost nothing.
 
 These toggles (marker, neighbours, keypoints, view, zoom, contrast bar, contrast
-mode, gamma, kymograph) are remembered per user in `view.ini` in the state directory,
+mode, gamma, kymograph, movie name) are remembered per user in `view.ini` in the state directory,
 not in `config.yaml`.
 
 ## Curvature kymograph

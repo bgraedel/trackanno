@@ -85,6 +85,7 @@ class AnnotationWidget(QWidget):
         self.show_skeleton = view["show_skeleton"]
         self.show_contrast = view["show_contrast"]
         self.show_kymograph = view["show_kymograph"]
+        self.show_movie = view["show_movie"]
         self.follow = view["follow"] if view["follow"] in FOLLOW_MODES else "centred"
         self.zoom = float(min(max(view["view_zoom"], ZOOM_STEPS[0]), ZOOM_STEPS[-1]))
         self._saved_contrast = (view["contrast"], view["gamma"])
@@ -193,6 +194,9 @@ class AnnotationWidget(QWidget):
         self.kymo_box = self._show_item(
             "kymograph", "Show the flagellum's curvature against time under the clip.",
             self.show_kymograph, self._on_kymograph_toggled, visible=pose)
+        self.movie_box = self._show_item(
+            "movie name", "Name the movie the clip comes from; untick to judge clips blind.",
+            self.show_movie, self._on_movie_toggled)
         self.show_menu.addSeparator()
         self.metrics_box = self._show_item(
             "metrics window (m)", "The computed metrics of this clip.",
@@ -257,6 +261,7 @@ class AnnotationWidget(QWidget):
         self.marks_label.linkActivated.connect(self._on_mark_link)
 
         self.metadata = MetadataPanel()
+        self.metadata.set_movie_shown(self.show_movie)
 
         # Review mode only: who labelled the clip, and any model disagreement.
         self.review_note = QLabel("")
@@ -1130,7 +1135,7 @@ class AnnotationWidget(QWidget):
         if index is not None and index in self.order:
             self.position = self.order.index(index)
         self._load()
-        self._status(f"undid {clip_id}", 3000)
+        self._status("undid the last label", 3000)
 
     # ----------------------------------------------------------- navigation -- #
     def next_clip(self) -> None:
@@ -1215,6 +1220,13 @@ class AnnotationWidget(QWidget):
         self._place_series()
         self._refresh_kymograph()
 
+    def _on_movie_toggled(self, state) -> None:
+        self.show_movie = bool(self.movie_box.isChecked())
+        save_view(show_movie=self.show_movie)
+        self.metadata.set_movie_shown(self.show_movie)
+        if self.metrics_window is not None:
+            self.metrics_window.set_movie_shown(self.show_movie)
+
     def _refresh_kymograph(self) -> None:
         """Build the kymograph for the clip on screen if it is wanted."""
         if self._kymograph_wanted() and self._clip is not None and self.order:
@@ -1232,6 +1244,7 @@ class AnnotationWidget(QWidget):
             self.metrics_window = MetricsWindow(self.cfg, self)
             self.metrics_window.closed.connect(lambda: self.metrics_box.setChecked(False))
             self.metrics_window.series_picked.connect(self.pick_series)
+            self.metrics_window.set_movie_shown(self.show_movie)
             self.metrics_window.conditions.changed.connect(self._on_conditions_changed)
         self._sync_metrics()
         self.metrics_window.open()

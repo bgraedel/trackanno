@@ -94,6 +94,7 @@ VIEW_SETTINGS: dict[str, Any] = {
     "ui.contrast": "clip",
     "ui.gamma": 1.0,
     "ui.show_kymograph": True,
+    "ui.show_movie": True,
 }
 
 # Removed keys, with the reason.
