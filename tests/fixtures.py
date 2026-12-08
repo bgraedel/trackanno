@@ -572,11 +572,12 @@ def clip_meta(i: int) -> dict:
 
 
 def old_schema(cfg) -> list[str]:
-    """A header without the provenance and audit columns."""
+    """A header without the provenance, audit and marks columns."""
     from trackanno.annotate import store as _store
 
     columns = _store.IDENTITY_COLUMNS + [g.name for g in cfg.categories] + _store.TRAILING_COLUMNS
-    return [c for c in columns if c not in (_store.PROVENANCE_COLUMN, _store.AUDIT_COLUMN)]
+    newer = (_store.PROVENANCE_COLUMN, _store.AUDIT_COLUMN, _store.MARKS_COLUMN)
+    return [c for c in columns if c not in newer]
 
 
 def write_old_csv(path: Path, cfg, rows: list[dict]) -> None:

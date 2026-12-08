@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from trackanno.annotate.clips import ClipStore
-from trackanno.annotate.store import AnnotationStore
+from trackanno.annotate.store import MARKS_COLUMN, AnnotationStore, decode_marks
 from trackanno.config import load_config
 from trackanno.view.overlay import build_clip_view, render_clip_rgb
 
@@ -177,6 +177,81 @@ def test_undo_removes_the_last_row(app, cfg, window) -> None:
     window._undo()
     app.processEvents()
     assert len(window.annotations) == n_before - 1
+
+
+def _mark(window, *frames: int) -> None:
+    window.viewer.pause()
+    for frame in frames:
+        window.viewer.seek(frame)
+        window.toggle_mark()
+
+
+def test_marked_frames_are_saved_with_the_label_as_movie_frames(app, cfg, window) -> None:
+    assert cfg.keys["mark_frame"] == ["f"]
+    group = cfg.categories[0]
+    clip_id = _current_id(window)
+    start = int(window.store.meta(window.order[window.position])["f_start"])
+    assert "no frames marked" in window.marks_label.text()
+    _mark(window, 2, 7, 2, 11)                         # the second press unmarks 2
+    assert window.viewer.canvas.marks == {7, 11}
+    text = window.marks_label.text()
+    assert ">8</a>" in text and ">12</a>" in text, "frames count from 1 on screen"
+    window.categories.toggle(group.name, group.options[0].name)      # commits, moves on
+    app.processEvents()
+    assert decode_marks(window.annotations.get(clip_id)[MARKS_COLUMN]) == [start + 7, start + 11]
+    assert window.viewer.canvas.marks == frozenset(), "the next clip starts unmarked"
+
+    window.previous_clip()
+    app.processEvents()
+    assert window.viewer.canvas.marks == {7, 11}, "they come back with the clip"
+    _mark(window, 7)
+    window.next_clip()
+    app.processEvents()
+    assert decode_marks(window.annotations.get(clip_id)[MARKS_COLUMN]) == [start + 11]
+
+
+def test_a_marked_frame_in_the_panel_goes_there_or_unmarks(app, window) -> None:
+    start = int(window.store.meta(window.order[window.position])["f_start"])
+    _mark(window, 3, 9)
+    window.viewer.seek(0)
+    window.marks_label.linkActivated.emit(f"seek:{start + 9}")
+    assert window.viewer.frame == 9
+    window.marks_label.linkActivated.emit(f"drop:{start + 3}")
+    assert window.viewer.canvas.marks == {9}
+    assert f"drop:{start + 3}" not in window.marks_label.text()
+    window.marks_label.linkActivated.emit(f"drop:{start + 9}")
+    assert "no frames marked" in window.marks_label.text()
+    from qtpy.QtCore import Qt
+
+    assert window.marks_label.focusPolicy() == Qt.NoFocus, "a click leaves the keys alone"
+
+
+def test_marks_alone_wait_for_the_label(app, cfg, window) -> None:
+    clip_id = _current_id(window)
+    _mark(window, 3)
+    window.next_clip()
+    app.processEvents()
+    assert not window.annotations.is_done(clip_id), "a required group is still unset"
+    assert any("not saved" in m for m in window.messages[-3:]), window.messages[-3:]
+    window.previous_clip()
+    app.processEvents()
+    _mark(window, 3)
+    window._clear_current()
+    assert window.viewer.canvas.marks == frozenset() and "no frames" in window.marks_label.text()
+
+
+def test_a_marked_frame_is_framed_on_the_picture(app, window) -> None:
+    window.viewer.pause()
+    window.viewer.seek(4)
+    app.processEvents()
+    plain = _painted(window.viewer.canvas)
+    window.toggle_mark()
+    app.processEvents()
+    marked = _painted(window.viewer.canvas)
+    assert (marked != plain).any(), "the mark is drawn"
+    window.viewer.seek(5)
+    app.processEvents()
+    assert window.viewer.canvas.marks == {4}
 
 
 def test_a_reopened_window_resumes_on_an_unlabelled_clip(app, cfg, store, window) -> None:

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +24,7 @@ __all__ = [
     "plain_json", "encode_cell", "decode_cell",
     "encode_provenance", "decode_provenance",
     "encode_audit", "decode_audit", "read_audit_records",
+    "MARKS_COLUMN", "encode_marks", "decode_marks",
     "IDENTITY_COLUMNS", "TRAILING_COLUMNS",
     "CsvLockedError", "csv_lock",
 ]
@@ -35,6 +36,9 @@ PROVENANCE_COLUMN = "selected_by"
 
 # Whether the clip was in the audit holdout when it was labelled (see `encode_audit`).
 AUDIT_COLUMN = "audit_holdout"
+
+# Frames marked on the clip, as movie frames (see `encode_marks`).
+MARKS_COLUMN = "marked_frames"
 
 IDENTITY_COLUMNS = [
     "clip_id", "movie_id", "source_file", "series", "channel",
@@ -48,6 +52,7 @@ TRAILING_COLUMNS = [
     # Keep newer columns last so older builds read the header unchanged.
     PROVENANCE_COLUMN,
     AUDIT_COLUMN,
+    MARKS_COLUMN,
 ]
 
 # config.RESERVED_GROUP_NAMES must list these columns too (a test checks).
@@ -170,6 +175,29 @@ def decode_audit(value) -> bool | None:
     raise ValueError(
         f"{AUDIT_COLUMN}={value!r} is not a readable audit-holdout flag; use '1', '0' or empty"
     )
+
+
+# --------------------------------------------------------------------------- #
+# marked frames
+# --------------------------------------------------------------------------- #
+def encode_marks(frames: Iterable[int]) -> str:
+    """Movie frames as ``"212|219|231"``, sorted, each once; ``""`` for none."""
+    return MULTI_SEP.join(str(f) for f in sorted({int(f) for f in frames}))
+
+
+def decode_marks(value) -> list[int]:
+    """The movie frames of a ``marked_frames`` cell, pandas floats included; raises if bad."""
+    if value is None:
+        return []
+    text = str(value).strip()
+    if not text or text.lower() in ("nan", "none"):
+        return []
+    try:
+        return sorted({int(float(part)) for part in text.split(MULTI_SEP) if part.strip()})
+    except ValueError:
+        raise ValueError(
+            f"{MARKS_COLUMN}={value!r} is not readable; use movie frames like '212|219'"
+        ) from None
 
 
 def read_audit_records(path: str | Path) -> dict[str, bool]:
@@ -403,7 +431,8 @@ class AnnotationStore:
         stamped, by_record = 0, 0
         for clip_id, row in rows.items():
             for col in self.columns:
-                row.setdefault(col, "")
+                if row.get(col) is None:            # absent, or cut short by an older build
+                    row[col] = ""
             try:
                 member = decode_audit(row.get(AUDIT_COLUMN))
             except ValueError as exc:
@@ -597,17 +626,19 @@ class AnnotationStore:
         suggestion: tuple[str, float] | None = None,
         suggestion_shown: bool = False,
         selected_by: Mapping | str | None = None,
+        marked_frames: Iterable[int] = (),
     ) -> dict:
         """Insert or update one clip's annotation and persist it.
 
-        ``selected_by`` says why the clip was shown; ``None`` means not recorded."""
+        ``selected_by`` says why the clip was shown; ``None`` means not recorded.
+        ``marked_frames`` are movie frames."""
         clip_id = str(meta["clip_id"])
         with self._writing():
             return self._record(clip_id, meta, values, uncertain, notes, dwell_s,
-                                suggestion, suggestion_shown, selected_by)
+                                suggestion, suggestion_shown, selected_by, marked_frames)
 
     def _record(self, clip_id, meta, values, uncertain, notes, dwell_s,
-                suggestion, suggestion_shown, selected_by) -> dict:
+                suggestion, suggestion_shown, selected_by, marked_frames=()) -> dict:
         previous = self.rows.get(clip_id)
 
         row = {
@@ -648,6 +679,7 @@ class AnnotationStore:
                 else (previous or {}).get(PROVENANCE_COLUMN, "")
             ),
             AUDIT_COLUMN: encode_audit(self._audit_membership(clip_id, previous)),
+            MARKS_COLUMN: encode_marks(marked_frames),
         }
         for group in self.cfg.categories:
             row[group.name] = values.get(group.name, "")

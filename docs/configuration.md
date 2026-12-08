@@ -62,7 +62,7 @@ value stops the load with a one-line message.
 shortcut and a `color`. `keys` rebinds the navigation shortcuts
 ([list](annotation.md#shortcuts)). A `keys` binding that is also a category key is
 dropped with a warning; the category keeps the key. The category editor refuses the
-navigation keys but allows `,`, `.` and `m`.
+navigation keys but allows `,`, `.`, `m` and `f`.
 
 ## Fixed settings and view toggles
 

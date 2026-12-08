@@ -113,6 +113,7 @@ class ClipCanvas(QWidget):
         self.show_overlay = True
         self.show_context = False
         self.show_skeleton = False
+        self.marks: frozenset[int] = frozenset()        # marked frames of the clip
 
     # -- content ------------------------------------------------------------ #
     def set_clip(self, array: np.ndarray, view: ClipView | None) -> None:
@@ -194,7 +195,25 @@ class ClipCanvas(QWidget):
         if self.show_overlay and self._view is not None:
             painter.setRenderHint(QPainter.Antialiasing, True)
             self._paint_overlay(painter, t, ox, oy, k, sx, sy)
+        if t in self.marks:
+            self._paint_mark(painter, QRectF(ox, oy, extent, extent))
         painter.end()
+
+    def _paint_mark(self, painter, rect: QRectF) -> None:
+        """An accent frame round the picture and "marked" in its corner."""
+        accent = QColor(tokens()["accent"])
+        painter.setPen(QPen(accent, 3.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(rect.adjusted(1.5, 1.5, -1.5, -1.5))
+        metrics = painter.fontMetrics()
+        chip = QRectF(rect.left() + 8, rect.top() + 8,
+                      metrics.horizontalAdvance("marked") + 14, metrics.height() + 6)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(chip, 4, 4)
+        painter.setPen(QColor(tokens()["on_accent"]))
+        painter.drawText(chip, Qt.AlignCenter, "marked")
+        painter.setBrush(Qt.NoBrush)
 
     def _paint_overlay(self, painter, t, ox, oy, k, sx, sy) -> None:
         view = self._view
@@ -326,6 +345,11 @@ class SimpleViewer(ClipViewer):
         self._frame = frame
         self.canvas.set_frame(frame)
         self._counter.setText(f"{frame + 1} / {n}")
+
+    def set_marks(self, frames) -> None:
+        """Frame the picture on the clip frames in ``frames``."""
+        self.canvas.marks = frozenset(int(f) for f in frames)
+        self.canvas.update()
 
     def set_scrubber(self, visible: bool) -> None:
         """Show or hide the slider and counter under the picture."""

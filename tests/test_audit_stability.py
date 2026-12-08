@@ -15,7 +15,7 @@ import pytest
 from trackanno.config import RESERVED_GROUP_NAMES, load_config
 from trackanno.annotate.reassociate import apply_reassociation, plan_reassociation, write_labels
 from trackanno.annotate.store import (
-    AUDIT_COLUMN, IDENTITY_COLUMNS, PROVENANCE_COLUMN, TRAILING_COLUMNS,
+    AUDIT_COLUMN, IDENTITY_COLUMNS, MARKS_COLUMN, PROVENANCE_COLUMN, TRAILING_COLUMNS,
     AnnotationStore, decode_audit, encode_audit, read_audit_records,
 )
 from trackanno.learn.suggest import AuditHoldout, _print_report, train_group
@@ -79,9 +79,9 @@ def _population(n: int = N_CLIPS) -> list[dict]:
 
 
 def _old_schema(cfg) -> list[str]:
-    """A header without the provenance and audit columns."""
+    """A header without the provenance, audit and marks columns."""
     columns = IDENTITY_COLUMNS + [g.name for g in cfg.categories] + TRAILING_COLUMNS
-    return [c for c in columns if c not in (PROVENANCE_COLUMN, AUDIT_COLUMN)]
+    return [c for c in columns if c not in (PROVENANCE_COLUMN, AUDIT_COLUMN, MARKS_COLUMN)]
 
 
 def _row(meta: dict, behaviour: str = "swimming") -> dict:
@@ -472,12 +472,11 @@ def test_the_new_column_is_last_so_an_older_build_leaves_the_file_alone(
                  selected_by={"rule": "margin", "score": 0.41})
     disk = _header(cfg.paths.csv)
 
-    assert disk[-1] == AUDIT_COLUMN, disk[-3:]
-    assert disk[-2] == PROVENANCE_COLUMN, disk[-3:]
+    assert disk[-3:] == [PROVENANCE_COLUMN, AUDIT_COLUMN, MARKS_COLUMN], disk[-3:]
 
-    last_release = [c for c in disk if c != AUDIT_COLUMN]
-    assert last_release + [AUDIT_COLUMN] == disk
-    assert _old_schema(cfg) + [PROVENANCE_COLUMN, AUDIT_COLUMN] == disk
+    last_release = [c for c in disk if c != MARKS_COLUMN]
+    assert last_release + [MARKS_COLUMN] == disk
+    assert _old_schema(cfg) + [PROVENANCE_COLUMN, AUDIT_COLUMN, MARKS_COLUMN] == disk
 
     # An older build appends a row one field short; the next open stamps it.
     with open(cfg.paths.csv, "a", encoding="utf-8", newline="") as fh:
@@ -490,6 +489,7 @@ def test_the_new_column_is_last_so_an_older_build_leaves_the_file_alone(
     assert read_audit_records(cfg.paths.csv).get(short) == cfg.suggest.audit_by_hash(short)
     assert _header(cfg.paths.csv) == store.columns, "the file is back at full width"
     assert reopened.get(short)[PROVENANCE_COLUMN] == "", "no provenance is invented"
+    assert reopened.get(short)[MARKS_COLUMN] == "", "no marks are invented"
 
 
 def test_the_reserved_names_still_cover_every_built_in_column(root: Path) -> None:

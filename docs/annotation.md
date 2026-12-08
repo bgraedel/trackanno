@@ -23,6 +23,7 @@ value in a single-choice group commits the row and moves on once every
 | `Ctrl+Z` | undo the last annotation | `undo` |
 | `,` / `.` | previous / next frame (pauses) | `frame_prev`, `frame_next` |
 | `m` | open or close the metrics window | `metrics` |
+| `f` | mark or unmark the frame on screen | `mark_frame` |
 
 The `?` button lists the bindings in effect. A `keys:` binding that is also a category
 key is dropped with a warning; the category keeps the key.
@@ -86,6 +87,48 @@ a tolerance per point, which on 129 close points would erase the small bends.
 `ui.kymo_sign: canonical` flips each clip so its time-averaged shape has
 positive curvature, where that sign is clear; otherwise the clip is shown as
 measured and the panel says "sign not determined". `raw` never flips.
+
+## Marking frames
+
+`f` marks the frame on screen, or unmarks it. A marked frame has an accent frame round the
+picture and **marked** in its corner, and the side panel lists the clip's marked frames,
+counted from 1. Clicking a frame there goes to it; its `×` unmarks it. Marks are part of the annotation: they are saved, undone and cleared
+(`Backspace`) with the label, and like a note they are not saved while a required group is
+unset. A clip is `clips.frames` long ([configuration](configuration.md)).
+
+The CSV keeps them in `marked_frames` as movie frames, which join straight onto the
+keypoints in `tracks.parquet`. The Head-Base angle at each marked frame of the clips labelled
+`good` in `quality`, and its change from the mark before:
+
+```python
+import numpy as np
+import pandas as pd
+
+from trackanno.annotate.store import decode_marks
+from trackanno.config import load_config
+
+cfg = load_config("config.yaml")
+labels = pd.read_csv(cfg.paths.csv)
+chosen = labels[labels["quality"].fillna("").str.split("|").map(lambda q: "good" in q)]
+marks = chosen.assign(frame=chosen["marked_frames"].map(decode_marks)).explode("frame")
+marks = marks.dropna(subset=["frame"]).astype({"frame": int})
+
+kp = pd.concat(
+    group.merge(pd.read_parquet(cfg.movie_dir(movie_id) / "tracks.parquet"),
+                on=["track_id", "frame"])
+    for movie_id, group in marks.groupby("movie_id"))
+
+head, base = cfg.keypoints.nodes.index("Head"), cfg.keypoints.nodes.index("Base")
+dx = kp[f"kp_x_{base}"] - kp[f"kp_x_{head}"]
+dy = kp[f"kp_y_{base}"] - kp[f"kp_y_{head}"]
+kp["angle_deg"] = np.degrees(np.arctan2(-dy, dx))    # counterclockwise on screen
+kp = kp.sort_values(["clip_id", "frame"])
+kp["turn_deg"] = (kp.groupby("clip_id")["angle_deg"].diff() + 180) % 360 - 180
+```
+
+`kp_x_i`, `kp_y_i` and `kp_c_i` (confidence) are keypoint `i` in the order of
+`keypoints.nodes`, in movie pixels. The change between two marks takes the short way round,
+so a turn of more than 180° between them needs a mark in between.
 
 ## The metrics window
 
@@ -187,10 +230,11 @@ is appended and `fsync`ed immediately; edits rewrite the file atomically under a
 clip_id, movie_id, source_file, series, channel, track_id, f_start, f_end,
 crop_x0, crop_y0, crop_w, crop_h, scale,
 <one column per category group>, uncertain, notes, annotator, timestamp_utc,
-dwell_s, suggested, suggest_conf, suggest_shown, selected_by, audit_holdout
+dwell_s, suggested, suggest_conf, suggest_shown, selected_by, audit_holdout,
+marked_frames
 ```
 
-Multi-choice values are `|`-joined. With `tracks.parquet`, the identity and
+Multi-choice values are `|`-joined, as are the [marked frames](#marking-frames). With `tracks.parquet`, the identity and
 geometry columns map a label back to the original movie:
 
 ```python

@@ -26,7 +26,7 @@ RESERVED_GROUP_NAMES = frozenset({
     "crop_x0", "crop_y0", "crop_w", "crop_h", "scale",
     "uncertain", "notes", "annotator", "timestamp_utc", "dwell_s",
     "suggested", "suggest_conf", "suggest_shown",
-    "selected_by", "audit_holdout",
+    "selected_by", "audit_holdout", "marked_frames",
 })
 
 
@@ -940,10 +940,11 @@ DEFAULT_KEYS = {
     "frame_prev": [","],
     "frame_next": ["."],
     "metrics": ["m"],
+    "mark_frame": ["f"],
 }
 _DEFAULT_KEYS = DEFAULT_KEYS
 # Shortcuts a category option may take; the action then loses that binding.
-YIELDING_KEYS = ("frame_prev", "frame_next", "metrics")
+YIELDING_KEYS = ("frame_prev", "frame_next", "metrics", "mark_frame")
 
 
 @dataclass

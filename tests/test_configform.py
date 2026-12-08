@@ -467,7 +467,7 @@ def test_the_category_editor_flags_a_reserved_name(app) -> None:
     assert any("already uses" in p for p in editor.problems()), editor.problems()
 
 
-@pytest.mark.parametrize("key,refused", [(".", False), ("m", False),
+@pytest.mark.parametrize("key,refused", [(".", False), ("m", False), ("f", False),
                                          ("o", True), ("Right", True)])
 def test_a_category_may_take_only_the_keys_that_yield(app, key, refused) -> None:
     from trackanno.gui.configform import CategoryEditor

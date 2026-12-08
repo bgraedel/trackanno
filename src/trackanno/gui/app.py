@@ -28,12 +28,12 @@ from ..config import FIXED_SETTINGS, Config
 from ..infer.agreement import differs, load_cv_predictions
 from ..video.movies import pixel_size_um
 from ..view.overlay import FOLLOW_LABELS, FOLLOW_MODES, build_clip_view
-from ..annotate.store import AnnotationStore
+from ..annotate.store import MARKS_COLUMN, AnnotationStore, decode_marks
 from ..learn.suggest import Suggester
 from .contrast import ContrastBar
 from .panels import CategoryPanel, MetadataPanel
 from .prefetch import Prefetcher
-from .theme import compact_button
+from .theme import compact_button, tokens
 from .kymograph import KymographView
 from .series import SeriesView
 from .viewer import SimpleViewer, follow_combo
@@ -245,6 +245,17 @@ class AnnotationWidget(QWidget):
         self.notes.installEventFilter(self)
         self.notes.returnPressed.connect(self._leave_notes)
 
+        # Frames marked on the clip, saved with the label as movie frames.
+        self._marks: set[int] = set()
+        self.marks_label = QLabel("")
+        self.marks_label.setWordWrap(True)
+        self.marks_label.setProperty("role", "muted")
+        self.marks_label.setTextFormat(Qt.RichText)
+        self.marks_label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.marks_label.setFocusPolicy(Qt.NoFocus)        # keys stay with the window
+        self.marks_label.setToolTip("Click a frame to go to it, × to unmark it")
+        self.marks_label.linkActivated.connect(self._on_mark_link)
+
         self.metadata = MetadataPanel()
 
         # Review mode only: who labelled the clip, and any model disagreement.
@@ -262,6 +273,7 @@ class AnnotationWidget(QWidget):
         side_layout.addWidget(self.categories)
         side_layout.addWidget(self.uncertain_box)
         side_layout.addWidget(self.notes)
+        side_layout.addWidget(self.marks_label)
         side_layout.addSpacing(8)
         side_layout.addWidget(source_title)
         side_layout.addWidget(self.metadata)
@@ -401,6 +413,8 @@ class AnnotationWidget(QWidget):
             bind(seq, lambda: self.viewer.step(+1))
         for seq in keys["metrics"]:
             bind(seq, lambda: self.metrics_box.setChecked(not self.metrics_box.isChecked()))
+        for seq in keys["mark_frame"]:
+            bind(seq, self.toggle_mark)
 
         for group in self.cfg.categories:
             for option in group.options:
@@ -652,6 +666,7 @@ class AnnotationWidget(QWidget):
         self._paint_suggestion()
         self.uncertain_box.setChecked(bool(existing and existing.get("uncertain") == "1"))
         self.notes.setText((existing or {}).get("notes", ""))
+        self._set_marks(decode_marks((existing or {}).get(MARKS_COLUMN)))
         self._suppress_advance = False
         self._current_values = self.categories.values()
 
@@ -793,11 +808,12 @@ class AnnotationWidget(QWidget):
         uncertain = self.uncertain_box.isChecked()
         notes = self.notes.text().strip()
         if existing is None:
-            return not (any(values.values()) or uncertain or notes)
+            return not (any(values.values()) or uncertain or notes or self._marks)
         return (
             all(existing.get(g.name, "") == values.get(g.name, "") for g in self.cfg.categories)
             and existing.get("uncertain", "0") == ("1" if uncertain else "0")
             and existing.get("notes", "") == notes
+            and decode_marks(existing.get(MARKS_COLUMN)) == sorted(self._marks)
         )
 
     def _commit(self) -> bool:
@@ -809,7 +825,7 @@ class AnnotationWidget(QWidget):
         values = self.categories.values()
         uncertain = self.uncertain_box.isChecked()
         notes = self.notes.text().strip()
-        has_any = any(values.values()) or uncertain or notes
+        has_any = any(values.values()) or uncertain or notes or self._marks
         existing = self.annotations.get(str(meta["clip_id"]))
         if not has_any:
             # Deselecting everything un-labels the clip.
@@ -851,6 +867,7 @@ class AnnotationWidget(QWidget):
                 suggestion=primary[1] if primary else None,
                 suggestion_shown=bool(primary),
                 selected_by=self._served.get(str(meta["clip_id"])),
+                marked_frames=self._marks,
             )
         except OSError as exc:
             # Report instead of raising out of a Qt slot.
@@ -1026,6 +1043,7 @@ class AnnotationWidget(QWidget):
         self.categories.clear()
         self.uncertain_box.setChecked(False)
         self.notes.clear()
+        self._set_marks(())
         self._suppress_advance = False
         self._current_values = self.categories.values()
         try:
@@ -1033,6 +1051,48 @@ class AnnotationWidget(QWidget):
         except OSError as exc:
             self._pending_message = self._write_failed(exc)
         self._update_progress(self.order[self.position], meta, 0.0)
+
+    # ---------------------------------------------------------- marked frames -- #
+    def toggle_mark(self) -> None:
+        """Mark the frame on screen, or unmark it; saved with the label on commit."""
+        if not self.order:
+            return
+        frame = self._clip_start() + self.viewer.frame
+        self._set_marks(self._marks ^ {frame})
+
+    def _clip_start(self) -> int:
+        return int(self.store.meta(self.order[self.position])["f_start"])
+
+    def _set_marks(self, frames) -> None:
+        """The marked movie frames; the viewer and the side panel show those in the clip."""
+        self._marks = {int(f) for f in frames}
+        start = self._clip_start() if self.order else 0
+        n = int(self._clip.shape[0]) if getattr(self, "_clip", None) is not None else 0
+        inside = sorted(f - start for f in self._marks if 0 <= f - start < n)
+        self.viewer.set_marks(inside)
+        keys = " / ".join(self.cfg.keys.get("mark_frame", [])) or "unbound"
+        if not self._marks:
+            self.marks_label.setText(f"no frames marked ({keys} marks this one)")
+            return
+        t = tokens()
+        link = "text-decoration: none; color: {}"
+        shown = " &nbsp; ".join(
+            f'<a href="seek:{start + f}" style="{link.format(t["text"])}">{f + 1}</a>&nbsp;'
+            f'<a href="drop:{start + f}" style="{link.format(t["muted"])}">×</a>'
+            for f in inside)
+        outside = len(self._marks) - len(inside)
+        more = f", and {outside} outside this clip" if outside else ""
+        self.marks_label.setText(f"marked frames ({keys}): &nbsp;{shown or '-'}{more}")
+
+    def _on_mark_link(self, href: str) -> None:
+        """A frame number goes to that frame; its × unmarks it."""
+        action, _, value = href.partition(":")
+        frame = int(value)
+        if action == "seek":
+            self.viewer.pause()
+            self.viewer.seek(frame - self._clip_start())
+        elif action == "drop":
+            self._set_marks(self._marks - {frame})
 
     def _write_failed(self, exc: OSError) -> str:
         """A one-line write error with a likely cause."""
@@ -1052,6 +1112,7 @@ class AnnotationWidget(QWidget):
                 self._paint_suggestion()
                 self.uncertain_box.setChecked(bool(existing and existing.get("uncertain") == "1"))
                 self.notes.setText((existing or {}).get("notes", ""))
+                self._set_marks(decode_marks((existing or {}).get(MARKS_COLUMN)))
                 self._suppress_advance = False
                 self._current_values = self.categories.values()
                 self._paint_review_note(clip_id, existing)

@@ -13,8 +13,8 @@ import pytest
 
 from trackanno.config import RESERVED_GROUP_NAMES, ConfigError, load_config
 from trackanno.annotate.store import (
-    AUDIT_COLUMN, IDENTITY_COLUMNS, PROVENANCE_COLUMN, TRAILING_COLUMNS,
-    AnnotationStore, decode_provenance, encode_provenance,
+    AUDIT_COLUMN, IDENTITY_COLUMNS, MARKS_COLUMN, PROVENANCE_COLUMN, TRAILING_COLUMNS,
+    AnnotationStore, decode_marks, decode_provenance, encode_marks, encode_provenance,
 )
 from fixtures import AWKWARD, STORE_CONFIG, clip_meta, old_row, old_schema, write_old_csv
 
@@ -167,9 +167,24 @@ def test_an_older_build_reading_a_new_csv_leaves_it_alone(root: Path) -> None:
     disk = _header(cfg.paths.csv)
     old_columns = old_schema(cfg)
     extra = [c for c in disk if c not in old_columns]
-    assert extra == [PROVENANCE_COLUMN, AUDIT_COLUMN], extra
+    assert extra == [PROVENANCE_COLUMN, AUDIT_COLUMN, MARKS_COLUMN], extra
     assert old_columns + extra == disk
     assert _provenance(AnnotationStore(cfg.paths.csv, cfg), 1)["rule"] == "margin"
+
+
+def test_marked_frames_are_kept_as_sorted_movie_frames(root: Path) -> None:
+    assert encode_marks([31, 12, 12]) == "12|31" and encode_marks([]) == ""
+    assert decode_marks("12|31") == [12, 31]
+    assert decode_marks(float("nan")) == decode_marks("") == decode_marks(None) == []
+    with pytest.raises(ValueError, match=MARKS_COLUMN):
+        decode_marks("12|x")
+    cfg = _cfg(root, "marks")
+    store = AnnotationStore(cfg.paths.csv, cfg)
+    store.record(clip_meta(1), {"behaviour": "swimming"}, marked_frames=[40, 33])
+    store.record(clip_meta(2), {"behaviour": "swimming"})
+    again = AnnotationStore(cfg.paths.csv, cfg)
+    assert again.get(clip_meta(1)["clip_id"])[MARKS_COLUMN] == "33|40"
+    assert again.get(clip_meta(2)["clip_id"])[MARKS_COLUMN] == ""
 
 
 def test_the_reserved_names_cannot_drift_from_the_schema() -> None:
