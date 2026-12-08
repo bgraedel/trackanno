@@ -21,6 +21,11 @@ merged with a class-agnostic NMS (`tiling.merge_iou`). A box cut by an interior
 tile border gives way to the neighbouring tile's complete copy. Frames that fit
 one tile skip tiling.
 
+**Reading.** Detection reads each frame once and reads the next ones while the
+detector runs. With `normalize.mode: per_frame` a frame's levels are measured as
+it is read; `fixed` samples 20 frames first. Cutting clips reads the movie once
+more, so a movie on a slow network share is best copied to a local disk.
+
 ## Tracking
 
 The merged full-frame boxes drive an ultralytics tracker directly.

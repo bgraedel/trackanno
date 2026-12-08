@@ -25,7 +25,8 @@ from ..annotate.clips import (
     specs_to_frame, write_clip_cache,
 )
 from ..config import FIXED_SETTINGS, Config, load_config
-from ..video.movies import MovieSource, Normalizer, discover_movies
+from ..video.movies import MovieSource, Normalizer, discover_movies, frame_levels
+from ..video.readahead import ReadAhead
 from ..progress import Cancelled, ConsoleReporter, NullReporter, Reporter
 from .tiling import TiledDetector
 from .tracking import build_tracker
@@ -38,19 +39,33 @@ def run_tracking(
     movie: MovieSource,
     detector: TiledDetector,
     cfg: Config,
-    normalizer: Normalizer,
+    normalizer: Normalizer | None,
     limit_frames: int | None = None,
     reporter: Reporter | None = None,
-) -> tuple[pd.DataFrame, np.ndarray | None]:
-    """Detect and track every frame; returns ``(tracks, features)``, features possibly None."""
+) -> tuple[pd.DataFrame, np.ndarray | None, Normalizer]:
+    """Detect and track every frame; returns ``(tracks, features, normalizer)``.
+
+    Without a ``normalizer`` each frame's levels are measured as it is read, and the returned
+    one is the per-frame curve they make. The next frames are read while the detector runs.
+    """
     reporter = reporter or NullReporter()
     tracker = build_tracker(cfg, movie.fps, (movie.height, movie.width))
     n_frames = min(movie.n_frames, limit_frames) if limit_frames else movie.n_frames
     n_kpts = cfg.n_keypoints
+    levels: list[tuple[float, float, float, float]] = []
 
+    def load(f: int):
+        raw = movie.frame(f)
+        if normalizer is not None:
+            return normalizer.to_rgb_u8(raw, f), None
+        row = frame_levels(raw, cfg.normalize)
+        return Normalizer.of_frame(row).to_rgb_u8(raw), row
+
+    frames = ReadAhead(range(n_frames), load)
     frames_c, ids_c, box_c, conf_c, kpt_c, feat_c = [], [], [], [], [], []
-    for f in reporter.track(range(n_frames), f"{movie.id}  detect + track", n_frames):
-        rgb = normalizer.to_rgb_u8(movie.frame(f), f)
+    for f, (rgb, row) in reporter.track(frames, f"{movie.id}  detect + track", n_frames):
+        if row is not None:
+            levels.append(row)
         dets = detector.detect(rgb)
         ids, idx = tracker.update(dets)
         if len(ids) == 0:
@@ -64,10 +79,12 @@ def run_tracking(
         if dets.feats is not None:
             feat_c.append(dets.feats[idx])
 
+    if normalizer is None:
+        normalizer = Normalizer.from_levels(levels, cfg.normalize.mode)
     if not frames_c:
         return pd.DataFrame(
             columns=["frame", "track_id", "x1", "y1", "x2", "y2", "conf"]
-        ), None
+        ), None, normalizer
 
     boxes = np.concatenate(box_c, axis=0)
     data = {
@@ -89,7 +106,7 @@ def run_tracking(
         if feat_c and len(feat_c) == len(frames_c)
         else None
     )
-    return pd.DataFrame(data), feats
+    return pd.DataFrame(data), feats, normalizer
 
 
 # --------------------------------------------------------------------------- #
@@ -528,16 +545,20 @@ def detect_movie(
         f"@ {movie.fps:g} fps | {'tiled ' + str(n_tiles) + ' tiles/frame' if tiled else 'single tile'}"
     )
 
-    normalizer = Normalizer.from_movie(
-        movie, cfg.normalize,
-        progress=lambda it: reporter.track(it, f"{movie.id}  intensity levels"),
-        n_frames=limit_frames,
-    )
-    normalizer.save(out_dir / NORM_FILE)
+    # A fixed mapping needs its levels first; per-frame levels are measured while detecting.
+    normalizer = None
+    if cfg.normalize.mode == "fixed":
+        normalizer = Normalizer.from_movie(
+            movie, cfg.normalize,
+            progress=lambda it: reporter.track(it, f"{movie.id}  intensity levels"),
+            n_frames=limit_frames,
+        )
 
     # Loaded first: it names the output nodes, and tracking keeps the pose Head only with names.
     centerline = _centerline_model(detector, cfg, reporter) if cfg.centerline.enabled else None
-    tracks, feats = run_tracking(movie, detector, cfg, normalizer, limit_frames, reporter)
+    tracks, feats, normalizer = run_tracking(
+        movie, detector, cfg, normalizer, limit_frames, reporter)
+    normalizer.save(out_dir / NORM_FILE)
     if centerline is not None:
         from .centerline import refine_tracks
 

@@ -15,6 +15,7 @@ import pandas as pd
 
 from ..config import FIXED_SETTINGS, Config, Normalize
 from ..video.movies import Normalizer
+from ..video.readahead import ReadAhead
 
 CROP_FROM = FIXED_SETTINGS["clips.crop_from"]            # bbox: p95 box extent
 SMOOTH_WINDOW = FIXED_SETTINGS["clips.smooth_window"]    # frames, follow: smooth
@@ -451,13 +452,12 @@ def write_clip_cache(
             needed.setdefault(f, []).append((row, s))
 
     height, width = movie.height, movie.width
-    frames = sorted(needed)
+    # The next frames are read while this one is cropped.
+    frames = ReadAhead(sorted(needed), lambda f: normalizer.to_u8(movie.frame(f), f))
     iterator = progress(frames) if progress else frames
 
     try:
-        for frame_idx in iterator:
-            u8 = normalizer.to_u8(movie.frame(frame_idx), frame_idx)
-
+        for frame_idx, u8 in iterator:
             for row, s in needed[frame_idx]:
                 t = frame_idx - s.f_start
                 crop = _crop(

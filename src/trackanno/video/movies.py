@@ -23,6 +23,7 @@ __all__ = [
     "ND2Movie",
     "Normalizer",
     "discover_movies",
+    "frame_levels",
     "open_movie",
     "pixel_size_um",
 ]
@@ -106,32 +107,49 @@ class Normalizer:
 
         opt = options or Normalize()
         n = min(movie.n_frames, n_frames) if n_frames else movie.n_frames
-        step = max(1, SUBSAMPLE)
-        pcts = (*opt.percentiles, *CACHE_PERCENTILES)
-
         if opt.mode == "fixed":
             idx = np.unique(np.linspace(0, n - 1, min(20, n)).astype(int))
         else:
             idx = np.arange(n)
 
         iterator = progress(idx) if progress else idx
-        rows = []
-        for i in iterator:
-            frame = np.asarray(movie.frame(int(i)))[::step, ::step]
-            rows.append(np.nanpercentile(frame, pcts) if frame.size else (0.0, 255.0) * 2)
+        rows = [frame_levels(movie.frame(int(i)), opt) for i in iterator]
+        return cls.from_levels(rows, opt.mode)
 
-        if not rows:
-            return cls(0.0, 255.0, mode=opt.mode)
+    @classmethod
+    def from_levels(cls, rows, mode: str = "fixed") -> Normalizer:
+        """The mapping from :func:`frame_levels` rows: their median for ``fixed``, else per row."""
+        if not len(rows):
+            return cls(0.0, 255.0, mode=mode)
 
         los_a, his_a, wide_lo, wide_hi = np.asarray(rows, float).T
         span_lo = float(np.median(wide_lo))
         span = (span_lo, max(float(np.median(wide_hi)), span_lo + 1.0))
-        if opt.mode == "fixed":
+        if mode == "fixed":
             lo, hi = float(np.median(los_a)), float(np.median(his_a))
             return cls(lo, max(hi, lo + 1.0), mode="fixed", cache_range=span)
 
         hi_curve = np.maximum(his_a, los_a + 1.0)
-        return cls(lo=los_a.tolist(), hi=hi_curve.tolist(), mode=opt.mode, cache_range=span)
+        return cls(lo=los_a.tolist(), hi=hi_curve.tolist(), mode=mode, cache_range=span)
+
+    @classmethod
+    def of_frame(cls, levels) -> Normalizer:
+        """One frame's mapping from its :func:`frame_levels` row, as :meth:`from_levels` maps it."""
+        lo, hi = float(levels[0]), float(levels[1])
+        return cls(lo, max(hi, lo + 1.0))
+
+
+def frame_levels(frame: np.ndarray, options=None) -> tuple[float, float, float, float]:
+    """A frame's ``percentiles`` and ``CACHE_PERCENTILES`` from a strided pixel subsample."""
+    from ..config import Normalize
+
+    opt = options or Normalize()
+    step = max(1, SUBSAMPLE)
+    sub = np.asarray(frame)[::step, ::step]
+    if not sub.size:
+        return (0.0, 255.0, 0.0, 255.0)
+    lo, hi, wide_lo, wide_hi = np.nanpercentile(sub, (*opt.percentiles, *CACHE_PERCENTILES))
+    return float(lo), float(hi), float(wide_lo), float(wide_hi)
 
 
 # --------------------------------------------------------------------------- #
