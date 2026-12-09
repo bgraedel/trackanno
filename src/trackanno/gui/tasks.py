@@ -15,7 +15,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
-from ..progress import CallbackReporter, Cancelled
+from ..progress import CallbackReporter, Cancelled, Estimate, format_duration
 from .theme import tokens
 
 __all__ = ["TaskRunner", "TaskPanel"]
@@ -32,11 +32,10 @@ class TaskRunner(QThread):
     failed = Signal(str)
     was_cancelled = Signal()
 
-    def __init__(self, work: Callable, parent=None, throttle: int = 5):
+    def __init__(self, work: Callable, parent=None):
         super().__init__(parent)
         self._work = work
         self._stop = threading.Event()
-        self._throttle = throttle
 
     def cancel(self) -> None:
         self._stop.set()
@@ -48,7 +47,6 @@ class TaskRunner(QThread):
             on_progress=lambda done, total: self.progressed.emit(done, total),
             on_overall=lambda done, total, label: self.overall.emit(done, total, label),
             stop=self._stop,
-            throttle=self._throttle,
         )
         try:
             result = self._work(reporter)
@@ -72,6 +70,9 @@ class TaskPanel(QWidget):
         self._runner: TaskRunner | None = None
         self._run_label = run_label
         self._build_work: Callable | None = None
+        self._estimate = Estimate()
+        self._stage = ""
+        self._movie = ""
 
         self.run_button = QPushButton(run_label)
         self.run_button.setProperty("accent", "true")
@@ -141,16 +142,17 @@ class TaskPanel(QWidget):
         cursor.insertText(message)
         self.log.moveCursor(QTextCursor.End)
 
-    def start(self, work: Callable, throttle: int = 5) -> None:
+    def start(self, work: Callable) -> None:
         if self.busy:
             return
+        self._estimate = Estimate()
         self.log.clear()
         self.bar.setRange(0, 0)          # indeterminate until the first stage
         self.bar.setFormat("starting")
         self.stage_label.setText("starting")
         self.run_button.setText("Cancel")
 
-        runner = TaskRunner(work, self, throttle=throttle)
+        runner = TaskRunner(work, self)
         runner.log_line.connect(self.append)
         runner.stage_started.connect(self._on_stage)
         runner.progressed.connect(self._on_progress)
@@ -180,6 +182,8 @@ class TaskPanel(QWidget):
             self.start(work)
 
     def _on_stage(self, label: str, total) -> None:
+        self._estimate.stage(total)
+        self._stage = label
         self.stage_label.setText(label)
         if total:
             self.bar.setRange(0, int(total))
@@ -190,14 +194,29 @@ class TaskPanel(QWidget):
             self.bar.setFormat(label)
 
     def _on_progress(self, done: int, total) -> None:
-        if total:
-            self.bar.setValue(int(done))
+        if not total:
+            return
+        self._estimate.progress(int(done))
+        self.bar.setValue(int(done))
+        left = self._estimate.stage_left()
+        self.bar.setFormat(f"{self._stage}  %v / %m"
+                           + ("" if left is None else f"   {format_duration(left)} left"))
+        self._paint_overall()
 
     def _on_overall(self, done: int, total: int, label: str) -> None:
+        self._estimate.overall(int(done), int(total))
+        # The movie in progress, counted from 1; the bar fills with the finished ones.
+        self._movie = f"movie {min(int(done) + 1, int(total))} / {int(total)}   {label}"
         self.overall_bar.setVisible(True)
         self.overall_bar.setRange(0, max(1, int(total)))
         self.overall_bar.setValue(int(done))
-        self.overall_bar.setFormat(f"movie %v / %m   {label}")
+        self._paint_overall()
+
+    def _paint_overall(self) -> None:
+        if self.overall_bar.isHidden():
+            return
+        left = self._estimate.describe()
+        self.overall_bar.setFormat(self._movie + (f"   {left}" if left else ""))
 
     def _on_done(self, ok: bool, message: str, level: str | None = None) -> None:
         self.bar.setRange(0, 1)

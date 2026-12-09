@@ -20,7 +20,9 @@ Longer explanations sit behind the `?` beside each page title.
 | **Review** | decoded bouts beside the footage ([details](prediction.md#the-review-page)) |
 | **Export** | overlay movies ([details](export.md)) |
 
-Long jobs run on a worker thread with a progress bar and a Cancel button.
+Long jobs run on a worker thread with a progress bar and a Cancel button. The bar
+estimates the time left in the current step and, for jobs over several movies, in
+the current movie and in all of them, from the pace so far.
 
 ## New project and presets
 

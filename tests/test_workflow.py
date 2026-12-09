@@ -703,7 +703,7 @@ def test_a_task_panel_job_finishes(app) -> None:
         return "done"
 
     panel.finished.connect(lambda ok: results.append(ok))
-    panel.start(work, throttle=1)
+    panel.start(work)
     assert pump(app, lambda: results) and results[0] is True
     assert "starting" in panel.log.toPlainText(), "the log keeps the job's output"
     panel.shutdown()
@@ -723,7 +723,7 @@ def test_a_cancelled_job_stops_and_is_not_a_failure(app) -> None:
         stopped.append("ran to completion")
 
     panel.finished.connect(lambda ok: results.append(ok))
-    panel.start(slow, throttle=1)
+    panel.start(slow)
     pump(app, lambda: panel.bar.value() > 2, timeout=10)
     panel.cancel()
     assert pump(app, lambda: results) and results[0] is False and not stopped

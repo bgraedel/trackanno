@@ -256,7 +256,7 @@ Review and Export pages. It never writes to your annotation CSV.</p>
             self._predict_summary = summarise(frame).splitlines()[0]
             return frame
 
-        self.tasks.start(work, throttle=1)
+        self.tasks.start(work)
         self.refresh_gate()
 
     def _build_work(self):
