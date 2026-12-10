@@ -44,14 +44,12 @@ Read off the same analysis:
 |---|---|
 | `wave_phase_slope` | slope of the line through the phase (rad/px) |
 | `wave_wavelength_px`, `_ratio` | 2 pi / abs(slope), and that over L |
-| `wave_direction` | -sign(slope): +1 base to tip, -1 tip to base |
-| `wave_speed_px_s` | direction x wavelength x frequency |
+| `wave_speed_px_s` | wavelength x frequency; the direction is `inst_direction` |
 | `wave_static_asym`, `_para` | Legendre coefficients 1 and 2 of the time-mean psi |
 | `wave_disp_amp_mean`, `_tip` | the spatial amplitude averaged along s, and at the tip |
 | `wave_excess` | the peak summed amplitude over the median one |
 | `wave_censored`, `wave_resolvable_hz` | the peak is below the floor of 2.5 cycles per window (3.3 Hz at 0.75 s); the floor |
 | `wave_interp_frac`, `wave_window_frames` | share of frames bridged; frames analysed |
-| `wave_flow`, `_coherence`, `_direction` | the correlation -<dpsi/dt dpsi/ds> of the keypoint chords over 5 frames, no spectrum: its median over the window, the median of its size, and its sign (+1 base to tip) |
 | `wave_freq_drift_hz`, `wave_freq_track_sd_hz` | spread of the frequency nearby and over the whole track |
 
 Details that matter for correctness:
@@ -99,12 +97,14 @@ an amplitude and a phase per point along s, read as the pipeline reads its spect
 | `inst_excess` | ridge power over the median power across frequencies: the confidence of the frame |
 | `inst_amp_mean`, `_asym`, `_para` | Legendre coefficients 0 to 2 of the amplitude along s |
 | `inst_phase_asym` | Legendre coefficient 1 of the phase along s, unwrapped |
-| `inst_phase_slope`, `inst_wavelength_px`, `inst_direction` | slope of a line through the phase (rad/px), 2 pi / abs(slope), and -sign(slope) |
+| `inst_phase_slope`, `inst_wavelength_px` | slope of a line through the phase (rad/px), and 2 pi / abs(slope) |
+| `inst_flow`, `inst_direction` | the correlation -<dpsi/dt dpsi/ds> of the high-passed angle over 0.15 s, from -1 to +1, and its sign: +1 base to tip |
 | `inst_angle_mean` | mean tangent angle along 0.9 L, its sign chosen per track so the median is positive |
 | `inst_curvature_mean` | mean absolute change of the angle along s (rad/px) |
 
 The `beat` feature group summarises a clip: the median of each column over its frames inside the
-wavelet's cone of influence (all frames for the angle, curvature and excess), with
+wavelet's cone of influence (all frames for the angle, curvature, excess and flow), the
+direction as the sign of the median flow, with
 `inst_freq_sd_hz`, `inst_angle_sd` and `inst_confident_frac`, the share of those frames with
 `inst_excess` >= 30. The cut only counts frames, since slow beats read a lower excess (see Limits).
 A clip with no frame inside the cone, near the end of a track or a gap, is summarised over all its
@@ -260,7 +260,7 @@ clips, though not this one.
   neighbouring nodes (0.65); 3% of frames and 0.5% of keypoints dropped. A second run uses white
   noise of 0.3 px on Head and Base and 0.6 px on the flagellum.
 * **Runs.** 491 cells (10,568 clips of 0.5 s) at 100 fps and 0.325 um/px with the measured
-  noise, 195 with white noise. With the measured noise, 87 to 100 cells each at 50 fps, at
+  noise, 491 with white noise. With the measured noise, 171 to 200 cells each at 50 fps, at
   200 fps, at 0.65 um/px, with tip-to-base beats of 24 to 40 Hz and with tip-to-base cells turning
   at up to 13 rad/s. Cells that switch
   beat type too often for a clip to hold one beat drop out.
@@ -280,21 +280,20 @@ error where a column reads off-centre):
 | column | fast beats | slow beats | use |
 |---|---|---|---|
 | `inst_freq_hz` | 1.5%, 1% off | 41%, 10% off (resolvable 5.2%, 6% off) | yes; check `inst_uncertain` |
-| `wave_freq_hz` | 4.6%, 3% off | 80%, 10% off (resolvable 43%, 6% off) | fast beats; resolvable slow ones |
-| `wave_freq_proximal_hz`, `_central_hz`, `_distal_hz` | 4.4 to 50%, 2 to 8% off | 75 to 116%, 11 to 14% off | fast beats |
-| `inst_freq_sd_hz`, `wave_freq_track_sd_hz` | 0.14 Hz, 1.1 Hz, 0 to 3% off | 1.9 Hz, 3.0 Hz, 5 to 12% off | fast beats |
-| `wave_freq_drift_hz` | 0.66 Hz, 14% off | 0.44 Hz, 4% off | with care |
-| `inst_direction`, `wave_direction` | resolvable: 97 to 98% right | resolvable: 93% right | resolvable waves (79 to 80% right over all slow clips) |
-| `wave_flow_direction` | 91% right (resolvable 99%) | 75% right (resolvable 91%) | yes; the best direction on real clips |
-| `wave_flow`, `wave_flow_coherence` | 0.23 to 0.24, 6% off | median 0.32 to 0.37 low, 73 to 76% off | ranks only, within one setup |
+| `wave_freq_hz` | 4.6%, 3% off | 80%, 12% off (resolvable 43%, 7% off) | fast beats; resolvable slow ones |
+| `wave_freq_proximal_hz`, `_central_hz`, `_distal_hz` | 4.4 to 50%, 2 to 8% off | 75 to 116%, 13 to 17% off | fast beats |
+| `inst_freq_sd_hz`, `wave_freq_track_sd_hz` | 0.14 Hz, 1.1 Hz, 0 to 2% off | 1.9 Hz, 3.0 Hz, 4 to 12% off | fast beats |
+| `wave_freq_drift_hz` | 0.66 Hz, 29% off | 0.44 Hz, 12% off | with care |
+| `inst_direction` | 89% right (resolvable 98%) | 83% right (resolvable 93%) | yes; right on 90% of real clips |
+| `inst_flow` | median 0.11 toward 0, 27% off | median 0.21 toward 0, 40% off | its sign; its size ranks only, within one setup |
 | `inst_angle_mean`, `inst_angle_sd`, `wave_static_mean`, `wave_static_asym`, `wave_static_para`, `tip_angle_std` | 0 to 2% off | 0 to 13% off | yes |
 | `inst_amp_mean` | 40% (resolvable 15%), 10% off (0.4%) | 86% (resolvable 40%), 25% off (5%) | resolvable waves |
 | `inst_amp_asym`, `inst_phase_asym`, `inst_phase_slope`, `inst_wavelength_px` | resolvable: 1 to 3% off | resolvable: 3 to 14% off | resolvable waves |
-| `wave_phase_slope`, `wave_phase_cycles`, `wave_phase_asym`, `wave_wavelength_px`, `_ratio` | resolvable: 2 to 5% off | resolvable: 8 to 20% off | resolvable waves |
-| `wave_amp_asym`, `wave_speed_px_s` | resolvable: 8%, 13% off | resolvable: 6%, 15% off | with care |
-| `wave_amp_mean`, `wave_amp_integral` | median 11 to 15% low, 17 to 23% off (resolvable 7 to 12%) | median 7 to 12% low, 24 to 25% off (resolvable 4 to 5%) | resolvable waves |
+| `wave_phase_slope`, `wave_phase_cycles`, `wave_phase_asym`, `wave_wavelength_px`, `_ratio` | resolvable: 2 to 4% off | resolvable: 8 to 20% off | resolvable waves |
+| `wave_amp_asym`, `wave_speed_px_s` | resolvable: 8%, 12% off | resolvable: 6%, 11% off | with care |
+| `wave_amp_mean`, `wave_amp_integral` | median 11 to 15% low, 17 to 22% off (resolvable 7 to 11%) | median 7 to 12% low, 24% off (resolvable 4 to 5%) | resolvable waves |
 | `wave_angular_amp`, `wave_disp_amp_*` | median 10 to 39% high | median 23 to 54% high | ranks only |
-| `wave_phase_rsq` | resolvable: 15% off | resolvable: 25% off | no |
+| `wave_phase_rsq` | resolvable: 11% off | resolvable: 23% off | no |
 | `inst_amp_para`, `inst_curvature_mean` | 28% off | 19 to 35% off | no |
 | `speed_*`, `net_displacement`, `path_length`, `radius_gyration` | 0.6 to 7.3 px or px/s, 0% off | 0.3 to 5.8, 0% off | yes, for moving cells |
 | `body_rotation_speed`, `straightness` | 0.13 rad/s, 0.06, 0% off | 0.27 rad/s, 0.13, 0% off | yes |
@@ -305,9 +304,9 @@ Still cells read the noise: `speed_mean` 4.5 px/s, `inst_angle_sd` 0.15 rad and
 `path_length` 2.2 px over a clip. They turn as the other cells do.
 
 The simulator cannot test `wave_phase_rsq`, and on slow beats `straightness`: their error is as
-large as the spread of the simulated cells. `wave_flow` and `wave_flow_coherence` are judged
-against the same correlation of the noise-free keypoints, so their rows show how far noise shrinks
-them toward 0, not whether they are right. [accuracy.md](accuracy.md) lists every column. A tested
+large as the spread of the simulated cells. `inst_flow` is judged against the same correlation
+of the noise-free keypoints, so its rows show how far noise shrinks it toward 0, not whether it
+is right. [accuracy.md](accuracy.md) lists every column. A tested
 row says the comparison can tell whether the column follows the cell; how well it does is in its
 error. A wavelength that changes twofold along the flagellum leaves the phase close to a straight
 line (true `wave_phase_rsq` 0.96 or more in 90% of fast clips, 0.99 or more in 90% of slow ones), so
@@ -328,7 +327,8 @@ median of 28 frames.
 
 **Real clips are harder.** Frozen real cells read about twice the amplitude and speed the measured
 noise gives a still simulated cell (`inst_amp_mean` 0.23 against 0.13 rad, `speed_mean` 10.6
-against 4.5 px/s), and real beats stand out less: the
+against 4.5 px/s) and a flow toward the base (median `inst_flow` -0.23, against 0.00), so many
+still beat weakly. Real beats stand out less: the
 median `inst_excess` is 5 to 7 on real beating clips, against 20 (slow) and 59 (fast) simulated.
 The noise spectrum does match: on frozen cells `inst_freq_hz` reads 2.9 Hz, against 7.3 Hz with
 the measured noise and 31 Hz with white noise. Read the simulated errors as a best case and judge
@@ -336,10 +336,10 @@ real clips by their own confidence:
 
 | `inst_excess` | `inst_freq_hz` within 10% (simulated) | direction right (all waves) | real base-to-tip | real tip-to-base |
 |---|---|---|---|---|
-| below 3 | 25% | 47% | 8% | 4% |
-| 3 to 5 | 62% | 68% | 34% | 33% |
-| 5 to 10 | 91% | 76% | 26% | 26% |
-| 10 to 30 | 100% | 89% | 21% | 15% |
+| below 3 | 25% | 50% | 8% | 4% |
+| 3 to 5 | 62% | 65% | 34% | 33% |
+| 5 to 10 | 91% | 81% | 26% | 26% |
+| 10 to 30 | 100% | 92% | 21% | 15% |
 | 30 or more | 100% | 91% | 2% | 16% |
 
 `inst_uncertain` marks the clips below 5: there `inst_freq_hz` is within 10% in 49% of fast and
@@ -353,20 +353,20 @@ real tip-to-base and 83% of base-to-tip clips have none. The page
 Under other conditions (see [accuracy.md](accuracy.md) for every column):
 
 * **Frame rate.** At 50 fps the simulator's fast beats (15 to 28 Hz) reach the Nyquist frequency:
-  on fast clips `inst_freq_hz` is 2% off, `inst_amp_mean` 46% and the direction right in 81%
+  on fast clips `inst_freq_hz` is 4% off, `inst_amp_mean` 48% and the direction right in 79%
   (resolvable). At 200 fps the per-frame columns read as at 100 fps, but the default 75-frame
-  window lasts 0.375 s, so slow beats lose `wave_freq_hz` (27% off, against 10%): scale
+  window lasts 0.375 s, so slow beats lose `wave_freq_hz` (28% off, against 12%): scale
   `spectral.window` with the frame rate.
-* **Pixel size.** At 0.65 um/px (a 27 px flagellum) fast-beat frequency holds (2% off), slow beats
-  lose (15%), and shape columns suffer: `inst_amp_mean` 18% and 31% off, `inst_curvature_mean` 49
-  and 36%. Real cells at 20x lie between the two scales (a median flagellum of 34 px, against 54 px
+* **Pixel size.** At 0.65 um/px (a 27 px flagellum) fast-beat frequency holds (1% off), slow beats
+  lose (16%), and shape columns suffer: `inst_amp_mean` 16% and 33% off, `inst_curvature_mean` 50
+  and 38%. Real cells at 20x lie between the two scales (a median flagellum of 34 px, against 54 px
   simulated).
 * **Fast beats.** Tip-to-base beats of 24 to 40 Hz read as well as slower ones: `inst_freq_hz`
-  p90 2.1%, 2% off; `wave_freq_hz` 13% off.
-* **Turning.** For cells turning at up to 13 rad/s, `body_rotation_speed` is within 0.11 rad/s
-  and `body_net_rotation_speed` within 0.21 rad/s (p90).
+  p90 2.4%, 1% off; `wave_freq_hz` 10% off.
+* **Turning.** For cells turning at up to 13 rad/s, `body_rotation_speed` is within 0.10 rad/s
+  and `body_net_rotation_speed` within 0.20 rad/s (p90).
 * **White noise.** White noise of 0.3 and 0.6 px, though smaller, has power at the beat
-  frequency: slow-beat `inst_freq_hz` p90 rises from 41% to 246% (14% off).
+  frequency: slow-beat `inst_freq_hz` p90 rises from 41% to 287% (17% off).
 * **Centerline.** A 129-node centerline with the same noise (assumed: no centerline model's error
   has been measured) reads fast beats as keypoints do (`inst_amp_mean` p90 11%) and slow ones
   worse (53% on resolvable waves, against 40%). `flagellum_len_mean` is within 3.2% (fast) and
@@ -386,23 +386,27 @@ frame. Frames without a value count as wrong.
 
 | estimate | frequency within 10% | within 5% | direction right |
 |---|---|---|---|
-| per frame, clean keypoints | 97.1% | 94.8% | 98.7% |
-| per frame, with jitter | 87.3% | 84.8% | 88.6% |
-| per frame, with jitter, `inst_excess` >= 30 (59% of frames) | 100.0% | 99.2% | 99.1% |
-| windowed, with jitter (a value in 80% of frames) | 67.0% | 57.7% | 75.1% |
+| per frame, clean keypoints | 97.1% | 94.8% | 96.1% |
+| per frame, with jitter | 87.3% | 84.8% | 85.7% |
+| per frame, with jitter, `inst_excess` >= 30 (59% of frames) | 100.0% | 99.2% | 99.5% |
+| windowed, with jitter (a value in 80% of frames) | 71.1% | 69.8% | - |
+
+The flow reads 0.15 s around a frame, so it has no value in a track's first and last 7 frames
+and lags a switch by as much. More than 20 frames from either, the direction is right in 99.9%
+of frames with clean keypoints and 89% with jitter.
 
 The wavelet width, jump penalty, smoothing cutoff and confidence cut were chosen on cells with seeds
 below 250. On 250 fresh cells (`--first-seed 5000`) the same rows read 96.7%, 86.8% and 99.9% for
-the frequency and 98.1%, 88.6% and 99.4% for the direction.
+the frequency and 96.3%, 85.1% and 99.8% for the direction.
 
 After 155 switches between beat types, the per-frame frequency settles within 10% of the new beat
 already during the simulator's 0.2 s blend (median 6 frames before it ends; 81% settle), the
-windowed one 22 frames after it (68% settle). Over 50-frame clips with jitter, every clip has a
+windowed one 21 frames after it (72% settle). Over 50-frame clips with jitter, every clip has a
 value: `inst_freq_hz` is within 2.1% of the simulator's frequency (p90), `inst_wavelength_px`
-within 1.1% of its wavelength (median; `wave_wavelength_px` within 0.9%) and `inst_direction`
-right in 96.6%. Medians over the frames with `inst_excess` >= 30 alone reach 1.6% and 99.4%, but
+within 1.1% of its wavelength (median; `wave_wavelength_px` within 0.5%) and `inst_direction`
+right in 96.5%. Medians over the frames with `inst_excess` >= 30 alone reach 1.6% and 99.9%, but
 leave a quarter of base-to-tip clips and an eighth of tip-to-base clips without a value; on those
-clips the all-frame median is right in direction 82% of the time, so read `inst_confident_frac`
+clips the all-frame median is right in direction 83% of the time, so read `inst_confident_frac`
 alongside.
 
 Against MATLAB's outputs for the same 0.75 s snippets (`validation/matlab/compare.py`), the
@@ -441,15 +445,15 @@ The 0.75 s window needs a burst to last about 0.4 s, whatever its frequency. A n
 ### Real tracks
 
 On 100 real tracks (powa7, 100 fps, 0.325 um/px, 6,192 windows), windows neither bad nor censored
-above 15 Hz are 99.9% tip to base and those of 4 to 10 Hz 90% base to tip with a static angle of
-0.92 rad, as expected for *Leishmania*; the spectral and flow directions agree on 98% and 91% of
-them. 36% of real windows are marked bad.
+above 15 Hz are 99.9% tip to base by their phase slope and those of 4 to 10 Hz 90% base to tip,
+with a static angle of 0.92 rad, as expected for *Leishmania*; `inst_direction` over the same
+windows reads 99% and 86%. 36% of real windows are marked bad.
 
-On the 188 labelled base-to-tip and tip-to-base clips of powa7, the direction is right on 84% with
-`wave_flow_direction`, against 75% with `wave_direction`, and `wave_flow` separates the two with an
-AUC of 0.93 (`wave_direction` 0.75, `inst_direction` 0.79). Real beats are weak, so the spectral
-peak is often noise, while the flow only asks which way the bend moves. Without the three flow
-columns the classifier lost 0.05 macro-F1 on powa7.
+On the 188 labelled base-to-tip and tip-to-base clips of powa7, `inst_direction` is right on 90%
+(99% of tip-to-base and 82% of base-to-tip clips), and `inst_flow` separates the two with an AUC
+of 0.96. The sign of the phase slope reaches an AUC of 0.79 at the wavelet ridge and 0.75 in the
+spectral window: real beats are weak, so the phase at the peak is often noise, while the flow
+only asks which way the bend moves.
 
 On powa_large (670 labelled clips, 2-fold leave-movie-out), real beats are slow or weak: only 5 to
 22% of base-to-tip frames reach `inst_excess` 30. The `beat` group alone scores a macro-F1 of

@@ -1,5 +1,6 @@
 #!/bin/bash
 # Submits every configuration of the accuracy check, each on the same seeds (20 cells per task).
+# The configurations run one after another, at most PARALLEL tasks (default 5) at a time.
 # Run from the repository root; extra sbatch options (partition, account) go in SBATCH_ARGS.
 #   SIM=/path/synthetic_leishmania.py ROOT=/path/out SBATCH_ARGS="--partition=all" \
 #       bash validation/accuracy_sweep.sh
@@ -11,12 +12,17 @@
 set -euo pipefail
 : "${SIM:?set SIM}" "${ROOT:?set ROOT}"
 mkdir -p logs/out logs/err "$ROOT"
+PARALLEL=${PARALLEL:-5}
+previous=""
 submit() {   # name, array, arguments
     local name=$1 array=$2
     shift 2
     # shellcheck disable=SC2086
-    sbatch ${SBATCH_ARGS:-} --job-name="accuracy_$name" --array="$array" \
-        --export=ALL,SIM="$SIM",OUT="$ROOT/$name",ARGS="$*" validation/accuracy.sbatch
+    previous=$(sbatch --parsable ${SBATCH_ARGS:-} ${previous:+--dependency=afterany:$previous} \
+        --job-name="accuracy_$name" --array="$array%$PARALLEL" \
+        --export=ALL,SIM="$SIM",OUT="$ROOT/$name",ARGS="$*" validation/accuracy.sbatch)
+    previous=${previous%%;*}
+    echo "accuracy_$name: job $previous"
 }
 submit iid       0-24 --noise iid --centerline
 submit real      0-24 --noise real --centerline
