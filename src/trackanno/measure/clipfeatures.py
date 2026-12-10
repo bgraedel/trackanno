@@ -15,9 +15,8 @@ from ..config import FIXED_SETTINGS, Config
 from ..video.movies import pixel_size_um
 from . import embeddings as emb
 
-# Frames between spectral estimates, and the support of wave_flow.
+# Frames between spectral estimates.
 SPECTRAL_HOP = FIXED_SETTINGS["spectral.hop"]
-FLOW_FRAMES = FIXED_SETTINGS["spectral.flow_frames"]
 
 __all__ = ["build_clip_features", "cached_clip_features", "feature_cache_key",
            "grid_delta", "window_features", "CLIP_FEATURES_FILE", "CONTEXT_PREFIX"]
@@ -156,7 +155,6 @@ def window_features(
         spectra = wavespectra.track_spectral_series(
             tdf, cfg.n_keypoints, fps,
             window=cfg.spectral.window, hop=SPECTRAL_HOP,
-            flow_frames=FLOW_FRAMES,
             # A centerline has no traced body: frames are judged on the flagellum alone.
             whole_trace=not cfg.centerline.enabled, um_per_px=um_per_px,
         )
@@ -346,7 +344,7 @@ def feature_cache_key(cfg: Config) -> str:
         "feature_version": FEATURE_VERSION,
         "pca_max_rows": emb.PCA_MAX_ROWS,
         "clips": _plain(cfg.clips),
-        "spectral": [_plain(cfg.spectral), SPECTRAL_HOP, FLOW_FRAMES],
+        "spectral": [_plain(cfg.spectral), SPECTRAL_HOP],
         "fixed": {k: v for k, v in FIXED_SETTINGS.items() if k.startswith("clips.")},
         "pose": [bool(cfg.is_pose), int(cfg.n_keypoints), bool(cfg.centerline.enabled),
                  cfg.tiff.pixel_size_um, cfg.nd2.pixel_size_um],
@@ -386,7 +384,7 @@ def cached_clip_features(cfg: Config) -> pd.DataFrame | None:
 
 
 # Bump whenever a feature's meaning changes, not only when columns change.
-FEATURE_VERSION = 20
+FEATURE_VERSION = 21
 
 # Carried in the table, never fed to a model.
 META_COLUMNS = (

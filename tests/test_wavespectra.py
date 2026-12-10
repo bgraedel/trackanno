@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 from trackanno.measure import wavespectra as ws
 from trackanno.measure.wavespectra import (
-    DEFAULT_FLOW_FRAMES, DEFAULT_HOP, DEFAULT_WINDOW, SERIES_COLUMNS,
+    DEFAULT_HOP, DEFAULT_WINDOW, SERIES_COLUMNS,
     spectral_series, track_spectral_series, window_values,
 )
 
@@ -107,10 +107,10 @@ def test_every_output_matches_matlab(key: str) -> None:
 
 
 @pytest.mark.parametrize("case,direction", [("tip_to_base", -1.0), ("base_to_tip", 1.0)])
-def test_the_phase_slope_gives_the_direction(case: str, direction: float) -> None:
+def test_the_phase_falls_along_the_direction(case: str, direction: float) -> None:
     px, py = gb.keypoints(case, 300)
     got = spectral_series(px, py, FPS, window=300, hop=300).iloc[0]
-    assert got["wave_direction"] == direction
+    assert np.sign(got["wave_phase_slope"]) == -direction
     assert np.sign(got["wave_phase_asym"]) == -direction
 
 
@@ -196,7 +196,7 @@ def test_a_motionless_flagellum_reports_matlabs_first_bin(matlab: bool) -> None:
     dead = spectral_series(*travelling_wave(200, amplitude=0.0), FPS, 75, 25, matlab=matlab)
     assert np.allclose(dead["wave_freq_hz"], BIN_75)
     assert np.allclose(dead["wave_amp_mean"], 0.0, atol=1e-9)
-    assert bool(dead["wave_direction"].isna().all())
+    assert bool(dead["wave_wavelength_px"].isna().all())
 
 
 def test_a_slow_beat_is_flagged_censored_with_matlabs_frequency() -> None:
@@ -204,62 +204,6 @@ def test_a_slow_beat_is_flagged_censored_with_matlabs_frequency() -> None:
     assert bool((slow["wave_censored"] == 1.0).all())
     assert bool((slow["wave_freq_hz"] < FLOOR_75).all())
     assert np.isclose(float(slow["wave_resolvable_hz"].iloc[0]), FLOOR_75)
-
-
-def test_noise_does_not_flip_the_direction() -> None:
-    px, py = travelling_wave(300, noise_px=1.0, seed=3, k_sign=-1)
-    series = spectral_series(px, py, FPS, DEFAULT_WINDOW, 10)
-    assert float((series["wave_direction"] == -1).mean()) > 0.95
-
-
-@pytest.mark.parametrize("window", [50, 75])
-def test_reversal_is_located(window: int) -> None:
-    flip = 250
-    px, py = travelling_wave(500, flip_at=flip, noise_px=0.3, seed=9)
-    series = spectral_series(px, py, FPS, window, 5)
-    direction = series["wave_direction"].to_numpy(float)
-    centres = series.index.to_numpy(int)
-    finite = np.isfinite(direction)
-    negative = np.flatnonzero(finite & (direction < 0))
-    located = int(centres[negative[0]]) if negative.size else -1
-    assert abs(located - flip) <= window // 4, f"found at {located}, true {flip}"
-    assert bool((direction[finite & (centres < flip - window // 2)] > 0).all())
-    assert bool((direction[finite & (centres > flip + window // 2)] < 0).all())
-
-
-@pytest.mark.parametrize("k_sign", [+1, -1])
-def test_flow_direction_needs_no_resolvable_beat(k_sign: int) -> None:
-    """A 2.5 Hz beat is below the window's floor; the flow columns still read it."""
-    px, py = travelling_wave(300, freq_hz=2.5, k_sign=k_sign)
-    series = spectral_series(px, py, FPS, DEFAULT_WINDOW, 10)
-    flow = series["wave_flow_direction"].dropna()
-    assert float(series["wave_censored"].mean()) > 0.5
-    assert len(flow) > 0 and bool((flow == k_sign).all())
-    assert bool((np.sign(series["wave_flow"].dropna()) == k_sign).all())
-    assert float(series["wave_flow_coherence"].median()) > 0.8
-
-
-def test_flow_locates_a_reversal_within_a_hop() -> None:
-    flip = 250
-    px, py = travelling_wave(500, flip_at=flip, noise_px=0.3, seed=9)
-    series = spectral_series(px, py, FPS, 75, DEFAULT_HOP)
-    centres = series.index.to_numpy(int)
-    value = series["wave_flow_direction"].to_numpy(float)
-    finite = np.isfinite(value)
-    negative = np.flatnonzero(finite & (value < 0))
-    located = int(centres[negative[0]]) if negative.size else -1
-    assert abs(located - flip) <= DEFAULT_HOP, f"found at {located}, true {flip}"
-    wrong = finite & (value != np.where(centres < flip, 1.0, -1.0))
-    assert int(wrong.sum()) * DEFAULT_HOP <= 2 * DEFAULT_FLOW_FRAMES
-
-
-def test_a_standing_wave_has_no_flow_coherence() -> None:
-    """``psi = A sin(wt) cos(ks)`` does not travel, so its coherence is low."""
-    phase = 2.0 * np.pi * 8.0 * np.arange(200) / FPS
-    psi = np.pi + 0.6 * np.sin(phase)[:, None] * np.cos((2.0 * np.pi / 60.0) * s_mid())[None, :]
-    standing = float(spectral_series(*chain(psi), FPS, 75, 25)["wave_flow_coherence"].median())
-    travelling = float(spectral_series(*travelling_wave(200), FPS, 75, 25)["wave_flow_coherence"].median())
-    assert standing < 0.2 and standing < 0.5 * travelling
 
 
 def test_the_quality_outputs_separate_a_wave_from_a_random_walk() -> None:
@@ -333,7 +277,8 @@ def test_window_values_reads_the_windows_centred_in_the_range(noisy_series) -> N
     assert values["n_windows"] == len(inside)
     assert (window_values(noisy_series, 125, 150)["n_windows"] + values["n_windows"]
             == len(centres[(centres >= 125) & (centres < 175)]))
-    assert values["wave_direction"] == 1.0
+    assert values["wave_speed_px_s"] == pytest.approx(values["wave_wavelength_px"]
+                                                      * values["wave_freq_hz"])
     assert np.isclose(values["wave_amp_mean"], float(noisy_series.loc[inside, "wave_amp_mean"].median()))
     assert all(c in values for c in SERIES_COLUMNS)
 
@@ -341,13 +286,6 @@ def test_window_values_reads_the_windows_centred_in_the_range(noisy_series) -> N
 def test_window_values_falls_back_to_the_nearest_window(noisy_series) -> None:
     early = window_values(noisy_series, 0, 5)
     assert early["n_windows"] == 1.0 and abs(early["centre_offset"]) > 5.0
-
-
-def test_a_straddling_readout_never_ties_at_zero() -> None:
-    """An even count of +-1 medians to 0.0; the median slope cannot tie."""
-    px, py = travelling_wave(400, flip_at=200, noise_px=0.2, seed=6)
-    at_flip = window_values(spectral_series(px, py, FPS, 50, 2), 190, 210)
-    assert at_flip["wave_direction"] in (1.0, -1.0)
 
 
 def test_an_empty_series_reads_out_as_nan() -> None:
@@ -422,12 +360,12 @@ def test_phase_linearity_is_one_only_for_an_exactly_flat_phase() -> None:
     assert ws._phase_line(noisy, s)[1] < 0.1
 
 
-def test_a_flagellum_smoothed_straight_has_no_direction() -> None:
+def test_a_flagellum_smoothed_straight_has_no_wavelength() -> None:
     """The pipeline's spline makes a weak wave a line; the fixed cutoff keeps it."""
     px, py = travelling_wave(150, freq_hz=12.0, amplitude=0.004)
     s = spectral_series(px, py, FPS, 75, 75, matlab=True)
-    assert s["wave_direction"].isna().all() and s["wave_wavelength_px"].isna().all()
-    assert (spectral_series(px, py, FPS, 75, 75)["wave_direction"] == 1.0).all()
+    assert s["wave_wavelength_px"].isna().all()
+    assert spectral_series(px, py, FPS, 75, 75)["wave_wavelength_px"].notna().all()
 
 
 def test_a_centerline_judges_frames_on_the_flagellum_alone() -> None:

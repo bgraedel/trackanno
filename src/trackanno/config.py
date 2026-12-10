@@ -50,7 +50,6 @@ FIXED_SETTINGS: dict[str, Any] = {
     "features.pool": 1,
     "features.dtype": "float16",
     "spectral.hop": 5,
-    "spectral.flow_frames": 5,
     "suggest.pca_components": 32,
     "suggest.min_macro_f1": 0.45,
     "suggest.seed": 0,
@@ -101,6 +100,7 @@ VIEW_SETTINGS: dict[str, Any] = {
 _REMOVED_KEYS = {
     "predict.decode": "Viterbi decoding was removed; use predict.min_bout_frames",
     "predict.self_transition": "Viterbi decoding was removed; use predict.min_bout_frames",
+    "spectral.flow_frames": "the wave_flow columns were removed; inst_flow gives the direction",
 }
 
 # Removed values of current settings, and their replacement.

@@ -41,9 +41,6 @@ KEYPOINT_DROP = 0.005
 # keypoints; input: what was fed in (dropouts, confidences).
 WAVE_TRUTH = {
     "wave_interp_frac": "input",
-    # A correlation whose size depends on how finely the flagellum is sampled; its sign is checked
-    # against the simulator as wave_flow_direction.
-    "wave_flow": "clean", "wave_flow_coherence": "clean",
     # A signal-to-noise statistic with no true value: shown against the true amplitude.
     "wave_excess": "behaviour", "inst_excess": "behaviour",
 }
@@ -57,15 +54,14 @@ for _name in ts.feature_names():
     KIN_TRUTH.setdefault(_name, "motion" if _name.startswith("body_") or _name in _MOTION
                          else "clean")
 # Measurements that estimate one of the simulator's beat parameters, shown against it as well.
-PHYSICAL = ("wave_freq_hz", "wave_wavelength_px", "wave_direction", "wave_speed_px_s",
+PHYSICAL = ("wave_freq_hz", "wave_wavelength_px", "wave_speed_px_s",
             "wave_length_px", "inst_freq_hz", "inst_wavelength_px", "inst_direction")
 # Beat columns: their truth is the same analysis on the exact flagellum.
 BEAT_PREFIXES = ("wave_", "inst_")
 # Drawn on log axes (sign dropped; direction has its own panel).
 LOG_AXES = {"wave_wavelength_px", "wave_wavelength_ratio", "wave_speed_px_s", "inst_wavelength_px"}
 # How an error is read: agree for signs and flags, rel for scales, abs otherwise.
-AGREE = {"wave_direction", "wave_flow_direction", "wave_censored", "wave_bad_window",
-         "inst_direction"}
+AGREE = {"wave_censored", "wave_bad_window", "inst_direction"}
 REL = {"wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz", "wave_freq_distal_hz",
        "inst_freq_hz", "inst_amp_mean", "inst_wavelength_px",
        "wave_wavelength_px", "wave_wavelength_ratio", "wave_speed_px_s", "wave_amp_mean",
@@ -136,15 +132,6 @@ def input_truth(noisy: pd.DataFrame, lo: int, hi: int) -> dict:
     }
 
 
-def flow_truth(state: dict, centres: np.ndarray, hop: int) -> np.ndarray:
-    """``wave_flow`` of the dense, noise-free angle read at the window centres."""
-    theta = state["theta"]
-    s = state["s"]
-    arc = np.broadcast_to(s * state["flagellum_len_px"], theta.shape)
-    flow = ws.flow_series(theta, arc, np.ones(theta.shape[0], bool), ws.DEFAULT_FLOW_FRAMES)
-    return ws._read_at(flow, centres, max(ws.DEFAULT_FLOW_FRAMES // 2, hop // 2))
-
-
 def one_cell(sl, cfg, seed: int, frames: int, window: int, hop: int,
              pixel_size_um: float) -> tuple[list[dict], pd.DataFrame]:
     rng = np.random.default_rng(seed)
@@ -172,7 +159,6 @@ def one_cell(sl, cfg, seed: int, frames: int, window: int, hop: int,
         "exact": beat_truth(state["theta"], state["s"], length, head_base, FPS),
     }
     centres = series["clean"].index.to_numpy(int)
-    flow = dict(zip(centres, flow_truth(state, centres, hop)))
     complete = np.zeros(frames, bool)
     chain = noisy[[f"kp_x_{k}" for k in range(N_KEYPOINTS)]].notna().all(axis=1).to_numpy()
     complete[noisy.frame.to_numpy(int)[chain]] = True
@@ -185,9 +171,6 @@ def one_cell(sl, cfg, seed: int, frames: int, window: int, hop: int,
             continue
         freq, wavelength_um = mode_params(sl, state["params"], mode)
         truth = wave_truth(state["theta"][lo:hi], state["s"], length, head_base[lo:hi], FPS)
-        truth["wave_flow"] = flow[centre]
-        truth["wave_flow_coherence"] = abs(flow[centre])
-        truth["wave_flow_direction"] = np.sign(flow[centre]) if flow[centre] != 0 else np.nan
         truth["wave_interp_frac"] = 1.0 - complete[lo:hi].mean()
         row = {"seed": seed, "centre": int(centre), "mode": mode,
                "cycles": freq * m / FPS,
@@ -197,8 +180,9 @@ def one_cell(sl, cfg, seed: int, frames: int, window: int, hop: int,
         physical = physical_truth(mode, freq, wavelength_um * state["ppum"], length)
         for key, value in physical.items():
             row["phys_" + key] = value
-        for key in ("freq_hz", "wavelength_px", "direction"):
+        for key in ("freq_hz", "wavelength_px"):
             row["phys_inst_" + key] = physical["wave_" + key]
+        row["phys_inst_direction"] = {"tip_to_base": -1.0, "base_to_tip": 1.0}.get(mode, np.nan)
         for kind, frame in series.items():
             for column in ws.SERIES_COLUMNS:
                 row[f"{kind}_{column}"] = float(frame.loc[centre, column])
@@ -247,8 +231,6 @@ def frame_rows(sl, state: dict, seed: int, frames: int, beats: dict,
     centres = windows.index.to_numpy(float)
     out["windowed_freq_hz"] = np.interp(out.frame, centres, windows["wave_freq_hz"].to_numpy(float),
                                         left=np.nan, right=np.nan)
-    out["windowed_direction"] = np.sign(np.interp(
-        out.frame, centres, windows["wave_direction"].to_numpy(float), left=np.nan, right=np.nan))
     for kind, beat in beats.items():
         for col in inst.SERIES_COLUMNS:
             out[f"{kind}_{col}"] = beat[col].to_numpy(float)
@@ -462,14 +444,14 @@ def frame_report(frames: pd.DataFrame) -> str:
         ("per frame, jitter", "noisy_inst_freq_hz", "noisy_inst_direction", steady),
         (f"per frame, jitter, inst_excess >= {inst.CONFIDENT_EXCESS:g}", "noisy_inst_freq_hz",
          "noisy_inst_direction", steady & confident),
-        ("windowed, jitter", "windowed_freq_hz", "windowed_direction", steady),
+        ("windowed, jitter", "windowed_freq_hz", None, steady),
     )
     for label, f_col, d_col, rows in estimates:
         e = (frames[f_col] / frames.phys_f - 1)[rows]
-        right = (frames[d_col] == frames.phys_d)[rows]
+        right = f"{(frames[d_col] == frames.phys_d)[rows].mean():.3f}" if d_col else "-"
         lines.append(f"| {label} | {int(rows.sum())} | {e.notna().mean():.2f} | "
                      f"{(e.abs() < 0.1).mean():.3f} | {(e.abs() < 0.05).mean():.3f} | "
-                     f"{e.median():+.3f} | {right.mean():.3f} |")
+                     f"{e.median():+.3f} | {right} |")
     lines += ["", f"Per-frame columns with jitter against the same readout of the exact flagellum "
               f"({n} frames):", "", "| column | error | median | p90 abs |", "|---|---|---|---|"]
     for col in inst.SERIES_COLUMNS:

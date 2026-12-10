@@ -7,7 +7,9 @@ per frame at ``N_POINTS`` along 0.9 of that frame's length. After a 1 Hz high-pa
 through a Morlet transform (omega0 = 6) on a log grid of frequencies. The ridge is the frequency path
 through the power summed along s that pays ``JUMP_COST`` per octave it moves. At the ridge each frame
 has an amplitude and a phase profile along s, read as the pipeline reads its spectrum at the peak; the
-frequency is the phase advance per frame there.
+frequency is the phase advance per frame there. The direction is the sign of the flow, the
+correlation -<dpsi/dt dpsi/ds> of the high-passed angle over ``FLOW_S``: it needs no spectral peak,
+so it holds on weak beats.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ N_FREQS = 48
 JUMP_COST = 4.0                  # per octave, in units of log power
 MAX_GAP = 5                      # frames without a flagellum bridged in time
 NO_BEAT_RAD = 1e-9               # ridge amplitude below which a frame has no beat
+FLOW_S = 0.15                    # s the flow correlates over
 # Ridge power over the median power across frequencies; above it a frame's beat is trusted
 # (validated with jitter: frequency within 10% in 99.95% of beating frames, direction right in 99%;
 # still cells stay below 22). Slow beats read lower, so it only sets inst_confident_frac.
@@ -48,14 +51,16 @@ UNCERTAIN_EXCESS = 5.0
 SERIES_COLUMNS = (
     "inst_freq_hz", "inst_excess", "inst_amp_mean", "inst_amp_asym", "inst_amp_para",
     "inst_phase_asym", "inst_phase_slope", "inst_wavelength_px",
-    "inst_direction", "inst_angle_mean", "inst_curvature_mean",
+    "inst_flow", "inst_direction", "inst_angle_mean", "inst_curvature_mean",
 )
 # Per clip: the median of each series column over its frames inside the cone of influence, or over
-# all its frames when none is inside (all frames always for the shape columns), and the spreads and
-# confident share, and whether the clip's beat is uncertain.
+# all its frames when none is inside (all frames always for the columns not read off the wavelet),
+# the direction as the sign of the median flow, the spreads and confident share, and whether the
+# clip's beat is uncertain.
 CLIP_COLUMNS = SERIES_COLUMNS + ("inst_freq_sd_hz", "inst_angle_sd", "inst_confident_frac",
                                  "inst_uncertain")
-_SHAPE_COLUMNS = ("inst_angle_mean", "inst_curvature_mean", "inst_excess")
+_ALL_FRAMES = ("inst_angle_mean", "inst_curvature_mean", "inst_excess", "inst_flow",
+               "inst_direction")
 
 
 def angle_field(curves: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -132,9 +137,34 @@ def _reach(freqs: np.ndarray, fps: float) -> np.ndarray:
     return np.sqrt(2.0) * OMEGA0 / (2.0 * np.pi * freqs) * fps
 
 
+def _centred_sum(values: np.ndarray, half: int) -> np.ndarray:
+    """Sliding sum over ``[i - half, i + half]``, clipped at the ends."""
+    cumulative = np.concatenate([[0.0], np.cumsum(values)])
+    idx = np.arange(values.size)
+    hi, lo = np.minimum(idx + half + 1, values.size), np.maximum(idx - half, 0)
+    return cumulative[hi] - cumulative[lo]
+
+
+def _flow(seg: np.ndarray, half: int) -> np.ndarray:
+    """-<dpsi/dt dpsi/ds> of a high-passed run over 2 half + 1 frames, scaled to [-1, 1]: positive
+    for bends running base to tip. NaN where the frames reach past the run."""
+    psi_t = np.gradient(seg, axis=0)
+    psi_t = 0.5 * (psi_t[:, :-1] + psi_t[:, 1:])
+    psi_s = np.diff(seg, axis=1)
+    cross = _centred_sum((psi_t * psi_s).sum(axis=1), half)
+    norm = np.sqrt(_centred_sum((psi_t ** 2).sum(axis=1), half)
+                   * _centred_sum((psi_s ** 2).sum(axis=1), half))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        flow = -cross / norm
+    flow[:half] = np.nan
+    flow[flow.size - half:] = np.nan
+    return flow
+
+
 def _transforms(psi: np.ndarray, valid: np.ndarray, fps: float):
-    """Per run of at least 8 valid frames: its bounds, its bridged frames, the power summed
-    along s (frames, freqs), the ridge, and the coefficients at a frequency index."""
+    """Per run of at least 8 valid frames: its bounds, its bridged frames, its high-passed angle,
+    the power summed along s (frames, freqs), the ridge, and the coefficients at a frequency
+    index."""
     fps = float(fps)
     freqs = _frequencies(fps)
     cost = JUMP_COST * np.abs(np.log2(freqs[:, None] / freqs[None, :]))
@@ -164,7 +194,7 @@ def _transforms(psi: np.ndarray, valid: np.ndarray, fps: float):
         for j in range(freqs.size):
             power[:, j] = (np.abs(at(j)) ** 2) @ w
         path = _ridge(np.log(np.maximum(power, 1e-300)), cost)
-        yield a, b, gap, power, path, at
+        yield a, b, gap, seg, power, path, at
 
 
 def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
@@ -182,7 +212,8 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
     freqs = _frequencies(fps)
     w = ws._trapz_weights(np.linspace(0.0, 1.0, N_POINTS))
     sx = np.linspace(0.0, 1.0, N_POINTS)
-    for a, b, gap, power, path, at in _transforms(psi, valid, fps):
+    half = max(1, int(FLOW_S * fps) // 2)
+    for a, b, gap, seg, power, path, at in _transforms(psi, valid, fps):
         n = b - a
         here = np.zeros((n, N_POINTS), dtype=complex)
         ahead = np.zeros((n, N_POINTS), dtype=complex)
@@ -203,6 +234,7 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
         inside = (t >= reach) & (t <= n - 1 - reach)
         median = np.median(power, axis=1)
         silent = np.sqrt(power[np.arange(n), path]) < NO_BEAT_RAD   # nothing moves: no beat to read
+        flow = _flow(seg, half)
         with np.errstate(divide="ignore", invalid="ignore"):
             block = {
                 "inst_freq_hz": advance * fps / (2.0 * np.pi),
@@ -211,7 +243,8 @@ def beat_from_curves(curves: dict[str, np.ndarray], fps: float) -> pd.DataFrame:
                 "inst_phase_asym": p_c[:, 1],
                 "inst_phase_slope": slope,
                 "inst_wavelength_px": np.where(slope != 0, 2.0 * np.pi / np.abs(slope), np.nan),
-                "inst_direction": -np.sign(slope),
+                "inst_flow": flow,
+                "inst_direction": np.where(flow != 0, np.sign(flow), np.nan),
             }
         for col, values in block.items():
             values = np.where(gap | silent, np.nan, values)
@@ -257,7 +290,7 @@ def beat_power(curves: dict[str, np.ndarray], fps: float) -> BeatPower:
     ridge = np.full(n_frames, np.nan)
     cone = np.zeros((n_frames, freqs.size), dtype=bool)
     valid = np.isfinite(psi).all(axis=1)
-    for a, b, gap, p, path, _at in _transforms(psi, valid, fps):
+    for a, b, gap, _seg, p, path, _at in _transforms(psi, valid, fps):
         t = np.arange(b - a)[:, None]
         keep = np.flatnonzero(~gap) + a
         power[keep] = p[~gap]
@@ -345,9 +378,10 @@ def window_values(series: pd.DataFrame | None, f_start: int, f_end: int) -> dict
         warnings.simplefilter("ignore", RuntimeWarning)
         for col in SERIES_COLUMNS:
             values = rows[col].to_numpy(dtype=float)
-            values = values if col in _SHAPE_COLUMNS else values[used]
+            values = values if col in _ALL_FRAMES else values[used]
             if np.isfinite(values).any():
                 out[col] = float(np.nanmedian(values))
+        out["inst_direction"] = float(np.sign(out["inst_flow"])) or np.nan
         freq = rows["inst_freq_hz"].to_numpy(dtype=float)[used]
         if np.isfinite(freq).sum() >= 2:
             out["inst_freq_sd_hz"] = float(np.nanstd(freq))

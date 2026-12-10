@@ -41,7 +41,8 @@ ABOUT: dict[str, tuple[str, str]] = {
     "inst_phase_asym": ("phase along s, Legendre 1", "rad"),
     "inst_phase_slope": ("slope of the phase along s", "rad/px"),
     "inst_wavelength_px": ("wavelength", "px"),
-    "inst_direction": ("wave direction, +1 base to tip", ""),
+    "inst_flow": ("-<dpsi/dt dpsi/ds> over 0.15 s, + base to tip", ""),
+    "inst_direction": ("sign of the flow, +1 base to tip", ""),
     "inst_angle_mean": ("mean tangent angle along 0.9 L", "rad"),
     "inst_curvature_mean": ("mean absolute change of the angle along s", "rad/px"),
 }
@@ -173,7 +174,7 @@ class ClipSeries:
             values = beats[source].to_numpy(dtype=float)
             # As window_values: frames inside the cone of influence, unless there are none.
             seen = np.isfinite(beats["inst_excess"].to_numpy(dtype=float))
-            if source not in inst._SHAPE_COLUMNS and seen.any():
+            if source not in inst._ALL_FRAMES and seen.any():
                 used = seen
         else:
             series = self._series(track_id, f_start, f_end).loc[f_start:f_end - 1]

@@ -26,7 +26,7 @@ from trackanno.gui.clipfilter import (
 def _table() -> pd.DataFrame:
     return pd.DataFrame({
         "inst_freq_hz": [9.0, 16.0, np.nan, 20.0],
-        "wave_direction": [1.0, -1.0, -1.0, np.nan],
+        "inst_direction": [1.0, -1.0, -1.0, np.nan],
         "speed_mean": [4.0, 5.0, 12.0, 25.0],
         "inst_uncertain": [False, True, False, False],
         "note": ["a", "b", "c", "d"],
@@ -36,10 +36,10 @@ def _table() -> pd.DataFrame:
 def test_a_clip_passes_when_it_meets_every_condition() -> None:
     table = _table()
     assert matching_ids(table, [Condition("inst_freq_hz", ">=", 15)]) == {"b", "d"}
-    assert matching_ids(table, [Condition("wave_direction", "==", -1)]) == {"b", "c"}
+    assert matching_ids(table, [Condition("inst_direction", "==", -1)]) == {"b", "c"}
     between = [Condition("speed_mean", ">=", 5), Condition("speed_mean", "<=", 20)]
     assert matching_ids(table, between) == {"b", "c"}
-    both = [Condition("inst_freq_hz", ">=", 15), Condition("wave_direction", "==", -1)]
+    both = [Condition("inst_freq_hz", ">=", 15), Condition("inst_direction", "==", -1)]
     assert matching_ids(table, both) == {"b"}
     assert matching_ids(table, [Condition("inst_uncertain", "==", 1)]) == {"b"}
     assert matching_ids(table, []) == {"a", "b", "c", "d"}
@@ -48,7 +48,7 @@ def test_a_clip_passes_when_it_meets_every_condition() -> None:
 def test_nan_a_missing_column_or_no_table_fails() -> None:
     table = _table()
     assert matching_ids(table, [Condition("inst_freq_hz", "<=", 100)]) == {"a", "b", "d"}
-    assert matching_ids(table, [Condition("wave_direction", "<=", 100)]) == {"a", "b", "c"}
+    assert matching_ids(table, [Condition("inst_direction", "<=", 100)]) == {"a", "b", "c"}
     assert matching_ids(table, [Condition("no_such_column", ">=", 0)]) == set()
     assert matching_ids(table, [Condition("note", ">=", 0)]) == set(), "text is not a number"
     assert matching_ids(None, [Condition("speed_mean", ">=", 0)]) == set()
@@ -64,7 +64,7 @@ def test_the_starting_value_and_the_comparisons_offered() -> None:
     assert offered_ops(-1.0) == (">=", "<=", "==")
     assert offered_ops(9.1) == (">=", "<=")
     assert offered_ops(math.nan) == (">=", "<=")
-    assert Condition("wave_direction", "==", -1.0).label == "wave_direction == -1"
+    assert Condition("inst_direction", "==", -1.0).label == "inst_direction == -1"
     assert Condition("inst_freq_hz", ">=", 9.0999999).label == "inst_freq_hz >= 9.1"
 
 
@@ -124,7 +124,7 @@ def metrics(app, window, ids, monkeypatch):
     table = pd.DataFrame({
         "clip_id": ids[:3], "movie_id": "synthetic", "f_start": 0,
         "inst_freq_hz": [9.1, 16.0, np.nan],
-        "wave_direction": [1.0, -1.0, -1.0],
+        "inst_direction": [1.0, -1.0, -1.0],
         "speed_mean": [150.0, 4.0, 12.0],
     })
     monkeypatch.setattr("trackanno.gui.metrics.cached_clip_features", lambda cfg: table)
@@ -175,7 +175,7 @@ def test_a_condition_from_the_menu_narrows_the_queue(app, window, metrics, ids) 
     assert panel.count.text() == "2 of 4 clips meet every condition"
     assert not panel.hint.isVisible() and panel.clear_button.isVisible()
     assert window.messages[-1] == "2 clips meet the feature conditions"
-    assert _menu(app, metrics, "wave_direction")[-1] == "only clips with wave_direction == 1"
+    assert _menu(app, metrics, "inst_direction")[-1] == "only clips with inst_direction == 1"
 
     panel._edits[0].setText("10")
     panel._edits[0].editingFinished.emit()
@@ -184,11 +184,11 @@ def test_a_condition_from_the_menu_narrows_the_queue(app, window, metrics, ids) 
     assert _queue(window) == {ids[1]}
     assert _clip_id(window) == ids[1] and metrics.clip_id == ids[1], "the window follows"
 
-    panel.add(Condition("wave_direction", "==", -1))
+    panel.add(Condition("inst_direction", "==", -1))
     app.processEvents()
     assert _queue(window) == {ids[1]}
     assert window.conditions_button.text() == "where 2 conditions"
-    assert "wave_direction == -1" in window.conditions_button.toolTip()
+    assert "inst_direction == -1" in window.conditions_button.toolTip()
 
     panel.remove(0)
     app.processEvents()
@@ -237,14 +237,14 @@ def test_the_conditions_combine_with_the_movie_and_the_mode(app, window, metrics
         app.processEvents()
     assert window.annotations.done_ids == {ids[0], ids[1]}
 
-    metrics.conditions.add(Condition("wave_direction", "==", -1))
+    metrics.conditions.add(Condition("inst_direction", "==", -1))
     window.movie_combo.setCurrentIndex(1)
     app.processEvents()
     assert _queue(window) == {ids[1], ids[2]}
     window.mode_combo.setCurrentIndex(window.mode_combo.findData("review"))
     app.processEvents()
     assert _queue(window) == {ids[1]}, "labelled and meeting the condition"
-    metrics.conditions.add(Condition("wave_direction", "==", 1))
+    metrics.conditions.add(Condition("inst_direction", "==", 1))
     app.processEvents()
     assert _queue(window) == {ids[0]}
     metrics.conditions.add(Condition("inst_freq_hz", ">=", 1000))

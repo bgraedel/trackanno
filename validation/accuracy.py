@@ -62,7 +62,7 @@ SIMULATOR, ANGLE, SWIMMING, OUTLINE, KEYPOINTS, INPUT, SAME, NONE = (
     "same analysis, exact flagellum", "no true value")
 _KIND = {
     **{c: SIMULATOR for c in ("wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz",
-                              "wave_freq_distal_hz", "wave_direction", "wave_flow_direction",
+                              "wave_freq_distal_hz",
                               "wave_length_px", "wave_freq_drift_hz", "wave_freq_track_sd_hz",
                               "inst_freq_hz", "inst_freq_sd_hz", "inst_direction",
                               "flagellum_len_mean")},
@@ -89,7 +89,7 @@ _KIND = {
     # sampled: judged on the clean keypoints.
     **{c: KEYPOINTS for c in ("shape_extent_mean", "shape_extent_std", "shape_pc1_mean",
                               "shape_pc2_mean", "shape_elongation", "body_len_mean",
-                              "wave_flow", "wave_flow_coherence")},
+                              "inst_flow")},
 }
 # Motion columns and the swimming quantity each reads.
 SWIM_OF = {**{c: c for c in ("speed_mean", "speed_median", "speed_p90", "net_displacement",
@@ -97,7 +97,7 @@ SWIM_OF = {**{c: c for c in ("speed_mean", "speed_median", "speed_p90", "net_dis
            "body_rotation_speed": "rotation_abs_mean",
            "body_net_rotation_speed": "net_rotation_abs_mean",
            "body_displacement_per_len": "per_len"}
-AGREE = {"wave_direction", "wave_flow_direction", "inst_direction", "wave_bad_window",
+AGREE = {"inst_direction", "wave_bad_window",
          "wave_censored"}
 REL = {"wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz", "wave_freq_distal_hz",
        "inst_freq_hz", "wave_amp_mean", "wave_amp_integral", "inst_amp_mean", "wave_angular_amp",
@@ -331,15 +331,13 @@ def wave_windows(sl, p, state, noisy, fps: float, frames: int, window: int, hop:
                        wave_amp_asym=e["amp_asym"],
                        wave_amp_integral=e["amp_integral"], wave_length_px=length)
             if beating:
-                direction = -1.0 if mode == "tip_to_base" else 1.0
                 for c in ("wave_freq_hz", "wave_freq_proximal_hz", "wave_freq_central_hz",
                           "wave_freq_distal_hz"):
                     out[c] = freq * float(rate[lo:hi].mean())
                 out.update(wave_phase_asym=e["phase_asym"],
                            wave_phase_rsq=e["phase_rsq"], wave_phase_cycles=e["phase_cycles"],
                            wave_phase_slope=e["phase_slope"], wave_wavelength_px=e["wavelength"],
-                           wave_wavelength_ratio=e["wavelength"] / length,
-                           wave_flow_direction=direction)
+                           wave_wavelength_ratio=e["wavelength"] / length)
         rows.append(out)
         centres.append(int(start) + m // 2)
     table = pd.DataFrame(rows, index=pd.Index(centres, name="frame"))
@@ -356,14 +354,9 @@ def clip_wave_truth(table: pd.DataFrame, lo: int, hi: int, mode: str, freq: floa
     """The clip's wave_* truths, pooled over its windows as the feature table pools them."""
     out = ws.WindowSource(table).at(lo, hi)
     if mode in ("tip_to_base", "base_to_tip"):
-        direction = -1.0 if mode == "tip_to_base" else 1.0
-        out["wave_direction"] = direction
-        out["wave_flow_direction"] = direction
-        out["wave_speed_px_s"] = (direction * out.get("wave_wavelength_px", np.nan)
-                                  * out.get("wave_freq_hz", freq))
+        out["wave_speed_px_s"] = out.get("wave_wavelength_px", np.nan) * out.get("wave_freq_hz", freq)
     else:
-        for c in ("wave_direction", "wave_flow_direction", "wave_speed_px_s"):
-            out[c] = np.nan
+        out["wave_speed_px_s"] = np.nan
     return {k: v for k, v in out.items() if k.startswith("wave_")}
 
 

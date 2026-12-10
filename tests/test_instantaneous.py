@@ -6,7 +6,7 @@ import golden_beats as gb
 import numpy as np
 import pandas as pd
 import pytest
-from test_wavespectra import FPS, travelling_wave
+from test_wavespectra import FPS, chain, s_mid, travelling_wave
 from trackanno.measure import instantaneous as inst
 from trackanno.measure import wavespectra as ws
 
@@ -36,6 +36,7 @@ def test_phase_profile_is_the_true_one(case: str) -> None:
     spec = gb.CASES[case]
     slope = -spec["direction"] * 2.0 * np.pi / spec["wavelength"]
     assert frames["inst_direction"].eq(spec["direction"]).all()
+    assert (spec["direction"] * frames["inst_flow"] > 0.8).all()
     assert frames["inst_phase_slope"].median() == pytest.approx(slope, rel=0.02)
     # A linear phase over 0.9 L has Legendre coefficient 1 equal to half its rise.
     rise = slope * ws.LENGTH_SHARE * gb.LENGTH
@@ -112,11 +113,14 @@ def test_window_values_take_every_frame_inside_the_cone() -> None:
     series["inst_excess"] = [100.0, 100.0, 1.0, 1.0, np.nan, np.nan]
     series["inst_freq_hz"] = [10.0, 12.0, 4.0, 4.0, 40.0, 40.0]
     series["inst_angle_mean"] = np.linspace(0.0, 0.5, 6)
+    series["inst_flow"] = [0.1, 0.2, -0.3, 0.3, -0.5, -0.5]
     out = inst.window_values(series, 0, 6)
     assert out["inst_freq_hz"] == 7.0
     assert out["inst_confident_frac"] == pytest.approx(0.5)
     assert out["inst_freq_sd_hz"] == pytest.approx(np.std([10, 12, 4, 4]))
     assert out["inst_angle_mean"] == pytest.approx(0.25)
+    # The flow needs no wavelet, so it is read over every frame.
+    assert out["inst_flow"] == pytest.approx(-0.1) and out["inst_direction"] == -1.0
     assert out["inst_uncertain"] == 0.0
     assert set(out) == set(inst.CLIP_COLUMNS)
 
@@ -134,7 +138,7 @@ def test_a_clip_wholly_outside_the_cone_is_read_over_all_its_frames() -> None:
     series = pd.DataFrame({c: np.nan for c in inst.SERIES_COLUMNS}, index=pd.RangeIndex(8, name="frame"))
     series["inst_excess"] = [np.nan] * 4 + [50.0] * 4
     series["inst_freq_hz"] = [9.0, 10.0, 11.0, 10.0, 20.0, 20.0, 20.0, 20.0]
-    series["inst_direction"] = [1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+    series["inst_flow"] = [0.5, 0.5, 0.5, -0.5, -0.5, -0.5, -0.5, -0.5]
     outside = inst.window_values(series, 0, 4)
     assert outside["inst_freq_hz"] == 10.0 and outside["inst_direction"] == 1.0
     assert outside["inst_freq_sd_hz"] == pytest.approx(np.std([9, 10, 11, 10]))
@@ -179,6 +183,21 @@ def test_frames_the_wavelet_reaches_past_the_track_are_never_confident() -> None
     assert (excess[reach + 1:-reach - 1] >= inst.CONFIDENT_EXCESS).all()
 
 
+@pytest.mark.parametrize("k_sign", [+1, -1])
+def test_the_flow_reads_a_beat_too_slow_for_a_spectral_window(k_sign: int) -> None:
+    flow = inst.beat_series(*travelling_wave(300, freq_hz=2.5, k_sign=k_sign), FPS)["inst_flow"]
+    assert bool((k_sign * flow.iloc[CORE] > 0.8).all())
+
+
+def test_a_standing_wave_has_no_flow() -> None:
+    """``psi = A sin(wt) cos(ks)`` does not travel."""
+    phase = 2.0 * np.pi * 8.0 * np.arange(200) / FPS
+    psi = np.pi + 0.6 * np.sin(phase)[:, None] * np.cos((2.0 * np.pi / 60.0) * s_mid())[None, :]
+    standing = inst.beat_series(*chain(psi), FPS)["inst_flow"].iloc[CORE].abs().median()
+    travelling = inst.beat_series(*travelling_wave(200), FPS)["inst_flow"].iloc[CORE].abs().median()
+    assert standing < 0.2 and travelling > 0.8
+
+
 def test_a_flagellum_that_never_moves_reads_nothing() -> None:
     px, py = gb.keypoints("small", 1)
     px, py = np.repeat(px, 200, axis=0), np.repeat(py, 200, axis=0)
@@ -201,7 +220,7 @@ def test_magnification_changes_nothing_but_lengths() -> None:
     px, py = travelling_wave(300, freq_hz=9.3, wavelength_ratio=0.9, noise_px=0.3, seed=4)
     a, b = inst.beat_series(px, py, FPS), inst.beat_series(3.0 * px, 3.0 * py, FPS)
     for col in ("inst_freq_hz", "inst_excess", "inst_amp_mean", "inst_amp_asym", "inst_amp_para",
-                "inst_phase_asym", "inst_direction", "inst_angle_mean"):
+                "inst_phase_asym", "inst_flow", "inst_direction", "inst_angle_mean"):
         assert np.allclose(a[col], b[col], rtol=1e-6, atol=1e-9, equal_nan=True), col
     assert np.allclose(a["inst_phase_slope"], 3.0 * b["inst_phase_slope"], equal_nan=True)
     assert np.allclose(3.0 * a["inst_wavelength_px"], b["inst_wavelength_px"], equal_nan=True)

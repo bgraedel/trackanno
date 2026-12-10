@@ -47,8 +47,7 @@ _NAMED = {
     "wave_phase_slope": "slope of the phase along the flagellum (rad/px)",
     "wave_wavelength_px": "wavelength: 2 pi over the phase slope (px)",
     "wave_wavelength_ratio": "wavelength over flagellum length",
-    "wave_direction": "wave direction: +1 base to tip, -1 tip to base",
-    "wave_speed_px_s": "wave speed: direction times wavelength times frequency (px/s)",
+    "wave_speed_px_s": "wave speed: wavelength times frequency (px/s)",
     "wave_static_asym": "time-mean angle along the flagellum, trend (Legendre 1)",
     "wave_static_para": "time-mean angle along the flagellum, curvature (Legendre 2)",
     "wave_disp_amp_mean": "sideways travel of the flagellum, mean along it (px)",
@@ -58,10 +57,6 @@ _NAMED = {
     "wave_resolvable_hz": "slowest beat the window resolves (Hz)",
     "wave_interp_frac": "share of the window's frames bridged over a gap",
     "wave_window_frames": "frames in the window analysed",
-    "wave_flow": "direction score from how the angle moves along the flagellum, no spectrum: "
-                 "+ base to tip, - tip to base; noise shrinks it toward 0",
-    "wave_flow_coherence": "how consistent that direction is; noise shrinks it toward 0",
-    "wave_flow_direction": "sign of wave_flow: +1 base to tip, -1 tip to base",
     "wave_freq_drift_hz": "spread of the beat frequency in nearby windows (Hz)",
     "wave_freq_track_sd_hz": "spread of the beat frequency over the whole track (Hz)",
     # the beat per frame, from a wavelet transform
@@ -77,7 +72,9 @@ _NAMED = {
     "inst_phase_asym": "phase along the flagellum per frame, trend (Legendre 1), median",
     "inst_phase_slope": "slope of the phase along the flagellum per frame, median (rad/px)",
     "inst_wavelength_px": "wavelength per frame, median (px)",
-    "inst_direction": "wave direction per frame, median: +1 base to tip, -1 tip to base",
+    "inst_flow": "direction score per frame from how the angle moves along the flagellum, "
+                 "median: + base to tip, - tip to base",
+    "inst_direction": "sign of inst_flow: +1 base to tip, -1 tip to base",
     "inst_angle_mean": "mean tangent angle along the flagellum per frame, median (rad)",
     "inst_angle_sd": "spread of that angle over the clip (rad)",
     "inst_curvature_mean": "mean bending along the flagellum per frame, median (rad/px)",

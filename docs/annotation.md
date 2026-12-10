@@ -161,7 +161,7 @@ ends of the track or a gap and is not trusted.
 ### Filtering the queue by a value
 
 Right-clicking a row offers to show only the clips at or above, or at or below, the clip's
-value, and equal to it when the value is a whole number such as `wave_direction` or
+value, and equal to it when the value is a whole number such as `inst_direction` or
 `inst_uncertain`. On a clip without a row the offer starts from the column's median. The
 condition goes to the list at the top of the window:
 

@@ -48,9 +48,9 @@ def beat_truth(theta: np.ndarray, s: np.ndarray, length_px: float, head_base_px:
 
 def physical_truth(mode: str, freq: float, wavelength_px: float, length_px: float) -> dict:
     """The simulator's own beat parameters, where a measurement estimates one."""
-    direction = {"tip_to_base": -1.0, "base_to_tip": 1.0}.get(mode, np.nan)
+    beating = mode in ("tip_to_base", "base_to_tip")
     return {"wave_freq_hz": freq, "wave_wavelength_px": wavelength_px,
-            "wave_direction": direction, "wave_speed_px_s": direction * wavelength_px * freq,
+            "wave_speed_px_s": wavelength_px * freq if beating else np.nan,
             "wave_length_px": length_px}
 
 

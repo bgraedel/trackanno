@@ -6,7 +6,6 @@ Fourier transformed in time. The smoothing is not the pipeline's: the flagellum 
 cutoff of ``SMOOTHING_SEGMENTS`` between keypoints, or ``SMOOTHING_UM`` along a dense centerline, and
 the body axis runs to the Base keypoint. ``matlab=True`` smooths as the pipeline does (``spaps`` with a
 tolerance of 0.2 L px^2, axis to the smoothed base). Lengths are in px, frequencies in Hz.
-``wave_direction`` +1 means the wave travels Base to Tip.
 """
 
 from __future__ import annotations
@@ -17,21 +16,19 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import CubicSpline, PchipInterpolator
 
-from .clipfeatures import BEAT_F_MIN_HZ, BEAT_MIN_CYCLES, _interp_nan, _on_grid, _safe
+from .clipfeatures import BEAT_F_MIN_HZ, BEAT_MIN_CYCLES, _on_grid, _safe
 
 __all__ = [
     "spectral_series", "window_values", "WindowSource", "track_spectral_series",
-    "flow_series", "segment_arcs", "smooth_rows", "linear_smooth", "frame_curves", "smoothed_curves",
+    "segment_arcs", "smooth_rows", "linear_smooth", "frame_curves", "smoothed_curves",
     "body_frame_curves", "analyse_window", "SMOOTHING_SEGMENTS", "SMOOTHING_UM",
-    "SERIES_COLUMNS", "DEFAULT_WINDOW", "DEFAULT_HOP", "DEFAULT_FLOW_FRAMES",
+    "SERIES_COLUMNS", "DEFAULT_WINDOW", "DEFAULT_HOP",
 ]
 
 # 0.75 s at 100 fps.
 DEFAULT_WINDOW = 75
 # 50 ms at 100 fps.
 DEFAULT_HOP = 5
-# Frames one flow estimate is read over.
-DEFAULT_FLOW_FRAMES = 5
 MIN_WINDOW_FRAMES = 8
 
 # processFile.m and batchProcess.m.
@@ -57,12 +54,10 @@ SERIES_COLUMNS = (
     "wave_static_mean", "wave_fit_error", "wave_xy_fit_error",
     "wave_disp_amp_max", "wave_angular_amp", "wave_length_px", "wave_bad_window",
     # -- read off the same analysis --------------------------------------------
-    "wave_phase_slope", "wave_wavelength_px", "wave_wavelength_ratio", "wave_direction",
-    "wave_speed_px_s", "wave_static_asym", "wave_static_para", "wave_disp_amp_mean",
+    "wave_phase_slope", "wave_wavelength_px", "wave_wavelength_ratio", "wave_speed_px_s",
+    "wave_static_asym", "wave_static_para", "wave_disp_amp_mean",
     "wave_disp_amp_tip", "wave_excess", "wave_censored", "wave_resolvable_hz",
     "wave_interp_frac", "wave_window_frames",
-    # -- direction without a spectrum, from the keypoint chords ---------------
-    "wave_flow", "wave_flow_coherence", "wave_flow_direction",
     # -- stability across windows ------------------------------------------------
     "wave_freq_drift_hz", "wave_freq_track_sd_hz",
 )
@@ -171,17 +166,6 @@ def _slice_starts(n: int, m: int, hop: int) -> np.ndarray:
     return np.arange(p_first, p_last + 1, dtype=int) * hop - mid
 
 
-def _centred_sum(values: np.ndarray, half: int) -> np.ndarray:
-    """Sliding sum over ``[i - half, i + half]`` along axis 0, clipped at the ends."""
-    n = values.shape[0]
-    zero = np.zeros((1,) + values.shape[1:], dtype=float)
-    cumulative = np.concatenate([zero, np.cumsum(values, axis=0)], axis=0)
-    idx = np.arange(n)
-    lo = np.clip(idx - half, 0, n)
-    hi = np.clip(idx + half + 1, 0, n)
-    return cumulative[hi] - cumulative[lo]
-
-
 def segment_arcs(chords: np.ndarray, angles: np.ndarray) -> np.ndarray:
     """Arc length of each segment, taking it as a circular arc through its two nodes.
 
@@ -199,81 +183,6 @@ def segment_arcs(chords: np.ndarray, angles: np.ndarray) -> np.ndarray:
     with np.errstate(invalid="ignore", divide="ignore"):
         gain = np.where(half > 1e-9, half / np.sin(np.where(half > 1e-9, half, 1.0)), 1.0)
     return chords * gain
-
-
-def _chord_angles(px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Chord tangent angles of Base..Tip against Head to Base, continuous in time at the base."""
-    ox, oy = px[:, 1], py[:, 1]
-    axis = np.arctan2(oy - py[:, 0], ox - px[:, 0])
-    c, s = np.cos(-axis)[:, None], np.sin(-axis)[:, None]
-    rx, ry = px[:, 1:] - ox[:, None], py[:, 1:] - oy[:, None]
-    fx, fy = rx * c - ry * s, rx * s + ry * c
-    dx, dy = np.diff(fx, axis=1), np.diff(fy, axis=1)
-    raw = np.arctan2(dy, dx)
-    base = raw[:, :1].copy()
-    finite = np.isfinite(base[:, 0])
-    if finite.sum() >= 2:
-        base[finite, 0] = np.unwrap(base[finite, 0])
-    steps = np.angle(np.exp(1j * np.diff(raw, axis=1)))
-    psi = np.concatenate([base, base + np.cumsum(steps, axis=1)], axis=1)
-    seg = segment_arcs(np.hypot(dx, dy), psi)
-    return psi, np.cumsum(seg, axis=1) - seg / 2.0
-
-
-def flow_series(
-    psi: np.ndarray, arc_px: np.ndarray, complete: np.ndarray,
-    frames: int = DEFAULT_FLOW_FRAMES,
-) -> np.ndarray:
-    """Per-frame wave direction as the correlation ``-<psi_t psi_s>`` in [-1, 1].
-
-    Sign as ``wave_direction`` (+1 Base to Tip); NaN where the stencil is mostly interpolated.
-    """
-    psi = np.asarray(psi, dtype=float)
-    n = psi.shape[0]
-    out = np.full(n, np.nan)
-    half = max(1, int(frames) // 2)
-    if psi.ndim != 2 or n < 2 * half + 1 or psi.shape[1] < 2:
-        return out
-    finite = np.isfinite(psi)
-    filled = np.where(finite, psi, 0.0)
-    seen = _centred_sum(finite.astype(float), half)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        static = np.where(seen > 0, _centred_sum(filled, half) / np.maximum(seen, 1), np.nan)
-    psi_t = np.gradient(psi, axis=0)
-    step = np.diff(arc_px, axis=1)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        psi_s = np.diff(psi - static, axis=1) / np.where(np.abs(step) > 1e-9, step, np.nan)
-    psi_t = 0.5 * (psi_t[:, :-1] + psi_t[:, 1:])
-    good = np.isfinite(psi_t) & np.isfinite(psi_s)
-    a, b = np.where(good, psi_t, 0.0), np.where(good, psi_s, 0.0)
-    cross = _centred_sum((a * b).sum(axis=1), half)
-    aa = _centred_sum((a * a).sum(axis=1), half)
-    bb = _centred_sum((b * b).sum(axis=1), half)
-    pairs = _centred_sum(good.sum(axis=1).astype(float), half)
-    detected = _centred_sum(np.asarray(complete, dtype=float), half)
-    span = _centred_sum(np.ones(n), half)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        local_fill = 1.0 - detected / np.maximum(span, 1.0)
-        denominator = np.sqrt(aa * bb)
-        out = np.where((denominator > 1e-12) & (pairs >= 4) & (local_fill <= MAX_BRIDGED),
-                       -cross / np.where(denominator > 0, denominator, np.nan), np.nan)
-    out = np.clip(out, -1.0, 1.0)
-    out[:half] = np.nan
-    out[n - half:] = np.nan
-    return out
-
-
-def _read_at(values: np.ndarray, centres: np.ndarray, reach: int) -> np.ndarray:
-    """Median of a per-frame series over ``+-reach`` frames of each centre."""
-    out = np.full(centres.size, np.nan)
-    n = values.shape[0]
-    for i, centre in enumerate(centres):
-        lo, hi = max(0, int(centre) - reach), min(n, int(centre) + reach + 1)
-        block = values[lo:hi]
-        block = block[np.isfinite(block)]
-        if block.size:
-            out[i] = float(np.median(block))
-    return out
 
 
 def _local_spread(values: np.ndarray, radius: int) -> np.ndarray:
@@ -691,8 +600,7 @@ def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float,
         wavelength = 2.0 * np.pi / abs(slope)
         out["wave_wavelength_px"] = wavelength
         out["wave_wavelength_ratio"] = wavelength / flag_len
-        out["wave_direction"] = -float(np.sign(slope))
-        out["wave_speed_px_s"] = out["wave_direction"] * wavelength * freq["all"]
+        out["wave_speed_px_s"] = wavelength * freq["all"]
     floor = max(BEAT_F_MIN_HZ, BEAT_MIN_CYCLES / (n / fps))
     out["wave_resolvable_hz"] = floor
     out["wave_censored"] = float(freq["all"] < floor)
@@ -704,7 +612,7 @@ def analyse_window(curves: dict[str, np.ndarray], lo: int, hi: int, fps: float,
 # --------------------------------------------------------------------------- #
 def spectral_series(
     px: np.ndarray, py: np.ndarray, fps: float, window: int = DEFAULT_WINDOW,
-    hop: int = DEFAULT_HOP, flow_frames: int = DEFAULT_FLOW_FRAMES, whole_trace: bool = True,
+    hop: int = DEFAULT_HOP, whole_trace: bool = True,
     um_per_px: float | None = None, matlab: bool = False,
 ) -> pd.DataFrame:
     """Beat measurements (:data:`SERIES_COLUMNS`) per sliding window, indexed by centre frame.
@@ -736,16 +644,6 @@ def spectral_series(
     rows = [analyse_window(curves, int(c), int(c) + m, fps, refine=not matlab) for c in starts]
     out = {c: np.array([r.get(c, np.nan) for r in rows], dtype=float) for c in SERIES_COLUMNS}
 
-    # Direction without a spectrum, from the keypoint chords over gaps filled in time.
-    complete = np.isfinite(px).all(axis=1) & np.isfinite(py).all(axis=1)
-    psi, arc = _chord_angles(_interp_nan(px), _interp_nan(py))
-    flow = flow_series(psi, arc, complete, flow_frames)
-    reach = max(int(flow_frames) // 2, int(hop) // 2)
-    out["wave_flow"] = _read_at(flow, centres, reach)
-    out["wave_flow_coherence"] = _read_at(np.abs(flow), centres, reach)
-    direction = np.sign(out["wave_flow"])
-    out["wave_flow_direction"] = np.where(direction == 0.0, np.nan, direction)
-
     # Frequency stability over windows that measured one.
     steady = np.where((out["wave_censored"] == 1.0) | (out["wave_bad_window"] == 1.0), np.nan,
                       out["wave_freq_hz"])
@@ -761,15 +659,15 @@ def spectral_series(
 def track_spectral_series(
     sub: pd.DataFrame, n_keypoints: int, fps: float, window: int = DEFAULT_WINDOW,
     hop: int = DEFAULT_HOP, n_frames: int | None = None, f_start: int | None = None,
-    flow_frames: int = DEFAULT_FLOW_FRAMES, whole_trace: bool = True,
+    whole_trace: bool = True,
     um_per_px: float | None = None, matlab: bool = False,
 ) -> pd.DataFrame:
     """:func:`spectral_series` from one track's rows, laid on the full frame grid first."""
     sub = sub.sort_values("frame")
     frames = sub["frame"].to_numpy(dtype=int)
     if frames.size == 0:
-        return spectral_series(np.empty((0, 0)), np.empty((0, 0)), fps, window, hop, flow_frames,
-                               whole_trace, um_per_px, matlab)
+        return spectral_series(np.empty((0, 0)), np.empty((0, 0)), fps, window, hop, whole_trace,
+                               um_per_px, matlab)
     if f_start is None:
         f_start = int(frames.min())
     if n_frames is None:
@@ -778,7 +676,7 @@ def track_spectral_series(
     ky = [f"kp_y_{k}" for k in range(n_keypoints)]
     px = _on_grid(sub, kx, int(n_frames), int(f_start))
     py = _on_grid(sub, ky, int(n_frames), int(f_start))
-    series = spectral_series(px, py, fps, window, hop, flow_frames, whole_trace, um_per_px, matlab)
+    series = spectral_series(px, py, fps, window, hop, whole_trace, um_per_px, matlab)
     series.index = pd.Index(series.index.to_numpy(dtype=int) + int(f_start), name="frame")
     return series
 
@@ -805,7 +703,7 @@ class WindowSource:
     def at(self, f_start: int, f_end: int) -> dict[str, float]:
         """Median of the rows centred in ``[f_start, f_end)``, else of the nearest row.
 
-        Directions and speed are recomputed from the median signed values.
+        The speed is recomputed from the median wavelength and frequency.
         """
         out: dict[str, float] = {c: np.nan for c in SERIES_COLUMNS}
         out["n_windows"] = 0.0
@@ -827,14 +725,8 @@ class WindowSource:
         for column, value in zip(self.columns, pooled):
             if np.isfinite(value):
                 out[column] = float(value)
-        slope = out.get("wave_phase_slope", np.nan)
-        out["wave_direction"] = _safe(
-            -float(np.sign(slope)) if np.isfinite(slope) and slope != 0.0 else np.nan)
-        flow = out.get("wave_flow", np.nan)
-        out["wave_flow_direction"] = _safe(
-            float(np.sign(flow)) if np.isfinite(flow) and flow != 0.0 else np.nan)
         out["wave_speed_px_s"] = _safe(
-            out["wave_direction"] * out.get("wave_wavelength_px", np.nan) * out.get("wave_freq_hz", np.nan))
+            out.get("wave_wavelength_px", np.nan) * out.get("wave_freq_hz", np.nan))
         return out
 
 
