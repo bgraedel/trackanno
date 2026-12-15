@@ -267,3 +267,67 @@ def test_the_shipped_template_loads_without_a_warning(tmp_path: Path) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert load_config(path) is not None
+
+
+# --------------------------------------------------------------------------- #
+# drawing tools
+# --------------------------------------------------------------------------- #
+def _with_shapes(tmp_path: Path, shapes) -> Path:
+    from trackanno.yamledit import replace_section
+
+    path = create_project(tmp_path / f"shapes{len(list(tmp_path.iterdir()))}")
+    path.write_text(replace_section(path.read_text(encoding="utf-8"), "shapes", shapes),
+                    encoding="utf-8")
+    return path
+
+
+def test_the_shipped_shape_tools_are_the_defaults(tmp_path: Path) -> None:
+    from trackanno.config import DEFAULT_SHAPE_TOOLS
+
+    assert yaml.safe_load(DEFAULT_CONFIG)["shapes"] == DEFAULT_SHAPE_TOOLS
+    cfg = load_config(create_project(tmp_path / "p"))
+    assert [(t.name, t.kind) for t in cfg.shapes] == [
+        (t["name"], t["kind"]) for t in DEFAULT_SHAPE_TOOLS]
+    assert cfg.keys["draw"] == ["d"]
+
+
+def test_shape_tools_are_read_from_the_config(tmp_path: Path) -> None:
+    cfg = load_config(_with_shapes(tmp_path, [
+        {"name": "axis", "kind": "line", "color": "#112233"},
+        {"name": "tip", "kind": "point"},
+    ]))
+    assert [(t.name, t.kind, t.color) for t in cfg.shapes] == [
+        ("axis", "line", "#112233"), ("tip", "point", "#CCCCCC")]
+    assert [t.smoothing for t in cfg.shapes] == [0.0, 0.0]
+    assert [t.arrow for t in cfg.shapes] == [False, False]
+    arrow = load_config(_with_shapes(tmp_path, [{"name": "way", "kind": "line", "arrow": True}]))
+    assert arrow.shapes[0].arrow is True
+    assert load_config(_with_shapes(tmp_path, [])).shapes == [], "an empty list turns them off"
+
+
+def test_a_freehand_tool_is_smoothed_unless_told_not_to(tmp_path: Path) -> None:
+    from trackanno.config import FREEHAND_SMOOTHING
+
+    cfg = load_config(_with_shapes(tmp_path, [
+        {"name": "a", "kind": "freehand"},
+        {"name": "b", "kind": "freehand", "smoothing": 0},
+        {"name": "c", "kind": "freehand", "smoothing": 22.5},
+    ]))
+    assert [t.smoothing for t in cfg.shapes] == [FREEHAND_SMOOTHING, 0.0, 22.5]
+
+
+@pytest.mark.parametrize("shapes, message", [
+    ([{"name": "a", "kind": "circle"}], "kind"),
+    ([{"name": "", "kind": "point"}], "name"),
+    ([{"name": "a", "kind": "point"}, {"name": "a", "kind": "line"}], "both named"),
+    ([{"name": "a", "kind": "point", "color": "red"}], "colour"),
+    ({"name": "a"}, "list"),
+    ([{"name": "a", "kind": "line", "smoothing": 5}], "freehand tools only"),
+    ([{"name": "a", "kind": "freehand", "smoothing": -1}], "smoothing"),
+    ([{"name": "a", "kind": "freehand", "smoothing": "lots"}], "smoothing"),
+    ([{"name": "a", "kind": "freehand", "arrow": True}], "line tools only"),
+    ([{"name": "a", "kind": "line", "arrow": "yes"}], "true or false"),
+])
+def test_a_bad_shape_tool_is_refused(tmp_path: Path, shapes, message) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load_config(_with_shapes(tmp_path, shapes))

@@ -19,11 +19,13 @@ value in a single-choice group commits the row and moves on once every
 | `+` / `-` / `0` | zoom in / out / reset | `zoom_in`, `zoom_out`, `zoom_reset` |
 | `u` | mark uncertain | `uncertain` |
 | `n` | type a note (`Esc` or `Enter` to leave) | `notes` |
-| `Backspace` | clear this clip's annotation | `clear` |
+| `Backspace` | clear this clip's annotation; with a shape selected, delete the shape | `clear` |
 | `Ctrl+Z` | undo the last annotation | `undo` |
 | `,` / `.` | previous / next frame (pauses) | `frame_prev`, `frame_next` |
 | `m` | open or close the metrics window | `metrics` |
 | `f` | mark or unmark the frame on screen | `mark_frame` |
+| `d` | next drawing tool, then none | `draw` |
+| `Delete` | delete the selected shape | `delete_shape` |
 
 The `?` button lists the bindings in effect. A `keys:` binding that is also a category
 key is dropped with a warning; the category keeps the key.
@@ -39,6 +41,7 @@ The **show** menu in the top bar holds the display toggles:
 * **kymograph** shows the [curvature kymograph](#curvature-kymograph) (pose projects only);
 * **movie name** names the source movie in the side panel and the metrics window;
   untick it to judge clips blind to their movie;
+* **shapes** (`d`) shows the [drawing tools](#drawing-shapes) and the shapes drawn;
 * **metrics window** (`m`) opens the [metrics window](#the-metrics-window).
 
 **view (s)** switches between two display transforms of the same cached pixels:
@@ -70,7 +73,7 @@ mapping for all frames, so the contrast set here does not flicker and clips
 almost nothing.
 
 These toggles (marker, neighbours, keypoints, view, zoom, contrast bar, contrast
-mode, gamma, kymograph, movie name) are remembered per user in `view.ini` in the state directory,
+mode, gamma, kymograph, movie name, shapes) are remembered per user in `view.ini` in the state directory,
 not in `config.yaml`.
 
 ## Curvature kymograph
@@ -131,6 +134,82 @@ kp["turn_deg"] = (kp.groupby("clip_id")["angle_deg"].diff() + 180) % 360 - 180
 `kp_x_i`, `kp_y_i` and `kp_c_i` (confidence) are keypoint `i` in the order of
 `keypoints.nodes`, in movie pixels. The change between two marks takes the short way round,
 so a turn of more than 180° between them needs a mark in between.
+
+## Drawing shapes
+
+**shapes** in the show menu puts the drawing tools over the top right corner of the clip,
+one symbol per tool, and draws the shapes on the frame on screen. Clicking a symbol draws
+with it, clicking it again stops. `d` steps through the tools, then none, and shows them if
+they are hidden. Drawing pauses the clip.
+
+| kind | drawn by |
+|---|---|
+| point | a click |
+| line | a drag, or a click on each end |
+| freehand | a drag |
+
+Holding a line or freehand symbol, or right clicking it, opens its settings:
+
+* **smoothing** (freehand): the pen trails the pointer on a string this many screen pixels
+  long, drawn as a thin line, and moves only when the string is pulled taut, so hand jitter
+  shorter than the string is mostly left out. The curve starts where it was pressed and on
+  release catches up to where it was let go. **off** follows the pointer exactly.
+* **arrow at the end** (line): an arrowhead where the line was finished. A line's points
+  are always saved from where it was started to where it ended, so this changes the
+  drawing, not the data.
+
+The settings apply at once and are kept per user in `view.ini`. The tool's `smoothing` and
+`arrow` in `config.yaml` are where they start.
+
+A right click drops a shape half drawn, or else stops drawing. A shape belongs to the frame
+it was drawn on and shows only there, in either view and at any zoom.
+
+A shape just drawn is selected, shown over a light band. With no tool picked, clicking a
+shape selects it and clicking elsewhere drops the selection, as does leaving its frame.
+`Delete` deletes the selected shape, and so does `Backspace`, which without a selection
+clears the label. The side panel lists the clip's shapes by frame and tool; clicking one
+goes to its frame and selects it, its `×` deletes it.
+
+Shapes are part of the annotation, like [marked frames](#marking-frames): saved, undone and
+cleared with the label, and not saved while a required group is unset.
+
+The tools are set in `config.yaml`. Without a `shapes` section there is one tool per kind;
+`shapes: []` turns drawing off. `smoothing` defaults to 10 on a freehand tool, `arrow` to
+false on a line. A saved shape whose tool is no longer listed is drawn grey.
+
+```yaml
+shapes:
+  - {name: axis, kind: line, color: "#A6D854"}
+  - {name: heading, kind: line, color: "#66C2A5", arrow: true}
+  - {name: tip, kind: point, color: "#E7298A"}
+  - {name: flagellum, kind: freehand, color: "#8DA0CB", smoothing: 15}
+```
+
+They are saved beside the CSV, `annotations.csv` giving `annotations.shapes.jsonl`, one
+shape per line:
+
+```json
+{"clip_id": "m1__t0007__f000150", "movie_id": "m1", "frame": 163, "tool": "axis", "kind": "line", "xy": [[412.5, 230.25], [440.0, 251.75]]}
+```
+
+`frame` is the movie frame and `xy` the points in movie pixels to 0.01 px, from where the
+shape was started. The file is written with the CSV under its lock, and `repair-links` moves
+shapes along with their labels. `shapes_table` gives one row per point, which joins onto
+`tracks.parquet` by `movie_id` and `frame`. The length of each line:
+
+```python
+import numpy as np
+
+from trackanno.annotate.shapes import shapes_path, shapes_table
+from trackanno.config import load_config
+
+cfg = load_config("config.yaml")
+points = shapes_table(shapes_path(cfg.paths.csv))
+# clip_id, movie_id, frame, shape, tool, kind, point, x, y
+ends = (points[points["kind"] == "line"]
+        .pivot(index=["clip_id", "frame", "shape"], columns="point", values=["x", "y"]))
+length_px = np.hypot(ends["x"][1] - ends["x"][0], ends["y"][1] - ends["y"][0])
+```
 
 ## The metrics window
 
@@ -236,8 +315,9 @@ dwell_s, suggested, suggest_conf, suggest_shown, selected_by, audit_holdout,
 marked_frames
 ```
 
-Multi-choice values are `|`-joined, as are the [marked frames](#marking-frames). With `tracks.parquet`, the identity and
-geometry columns map a label back to the original movie:
+Multi-choice values are `|`-joined, as are the [marked frames](#marking-frames). The
+[drawn shapes](#drawing-shapes) are in a file of their own. With `tracks.parquet`, the
+identity and geometry columns map a label back to the original movie:
 
 ```python
 original_x = crop_x0 + cache_x / scale

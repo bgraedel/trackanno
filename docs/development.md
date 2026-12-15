@@ -51,7 +51,7 @@ trackanno prepare --self-test --tile 320 --movies <id>
 | `progress.py` | progress reporting and cancellation for long jobs |
 | `video/` | movie reading (TIFF, ND2) and the shared model registry (`models.py`) |
 | `detect/` | `prepare.py` (the `prepare` command), tiling, tracker backends, detector embeddings |
-| `annotate/` | clip planning and cache (`clips.py`), the annotation CSV (`store.py`), `reassociate.py` (`repair-links`) |
+| `annotate/` | clip planning and cache (`clips.py`), the annotation CSV (`store.py`), the shapes file (`shapes.py`), `reassociate.py` (`repair-links`) |
 | `measure/` | per-frame track series, beat spectra, kymograph, clip features, embeddings |
 | `learn/` | `suggest.py` (the `suggest` command), `select.py` (margin selection) |
 | `infer/` | dense windows, bout decoding, `predict.py`, `transitions.py`, `figures.py`, CV agreement |
@@ -63,6 +63,7 @@ trackanno prepare --self-test --tile 320 --movies <id>
 | `gui/clipfilter.py` | conditions on the feature table that narrow the queue |
 | `gui/configform.py` | the Configure form, category and keypoint editors |
 | `gui/viewprefs.py` | per-user view toggles in QSettings |
+| `gui/shapes.py` | drawn shapes: their painter, the tool symbols and their settings |
 | `gui/` (other) | viewer, kymograph panel, distribution chart, task panel, prefetch, theme |
 
 `notebooks/` holds the downstream-analysis notebook and `motifs.py`.

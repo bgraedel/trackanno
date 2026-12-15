@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import Config
+from .shapes import read_shapes, shapes_path, tidy_shapes, write_shapes
 
 __all__ = [
     "AnnotationStore", "MULTI_SEP", "PROVENANCE_COLUMN", "AUDIT_COLUMN",
@@ -335,6 +336,14 @@ def csv_lock(path: str | Path, wait: float | None = None):
         _unlock(path)
 
 
+def _file_stat(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
 def _norm(row: dict | None) -> dict | None:
     """A row as comparable text, ignoring empty cells."""
     if row is None:
@@ -357,7 +366,14 @@ class AnnotationStore:
         self.columns = IDENTITY_COLUMNS + self.group_columns + TRAILING_COLUMNS
         self.rows: dict[str, dict] = {}
         self._order: list[str] = []
-        self._undo_stack: list[tuple[str, dict | None, int]] = []
+        # (clip_id, row before, position, shapes before) per record or clear.
+        self._undo_stack: list[tuple[str, dict | None, int, list[dict]]] = []
+        # Shapes drawn on clips, kept in the shapes file beside the CSV.
+        self.shapes_path = shapes_path(self.path)
+        self.shapes: dict[str, list[dict]] = {}
+        self._shape_movies: dict[str, str] = {}
+        self._shapes_base: dict[str, list[dict]] = {}
+        self._shapes_stat: tuple[int, int] | None = None
         # Serialises CSV access across threads (os.replace fails on open handles on Windows).
         self._lock = threading.RLock()
         # Disk state at our last read or write, for detecting other writers.
@@ -446,6 +462,7 @@ class AnnotationStore:
         return stamped, by_record
 
     def _load(self) -> None:
+        self._load_shapes()
         if not self.path.exists():
             return
         self._repair_torn_append()
@@ -493,6 +510,53 @@ class AnnotationStore:
                 self._held = False
                 _unlock(self.path)
 
+    def _read_shapes(self) -> dict[str, tuple[str, list[dict]]]:
+        try:
+            return read_shapes(self.shapes_path)
+        except ValueError as exc:
+            raise ValueError(f"{exc}; fix or move the file to open the annotations") from None
+
+    def _load_shapes(self) -> None:
+        self._shapes_stat = _file_stat(self.shapes_path)
+        clips = self._read_shapes()
+        self.shapes = {clip_id: shapes for clip_id, (_, shapes) in clips.items()}
+        self._shape_movies = {clip_id: movie_id for clip_id, (movie_id, _) in clips.items()}
+        self._shapes_base = {clip_id: list(shapes) for clip_id, shapes in self.shapes.items()}
+
+    def _sync_shapes(self) -> None:
+        """Merge shapes another process wrote: clips changed here win, others take the disk's."""
+        stat = _file_stat(self.shapes_path)
+        if stat == self._shapes_stat:
+            return
+        theirs = self._read_shapes()
+        merged: dict[str, list[dict]] = {}
+        for clip_id in dict.fromkeys([*self.shapes, *theirs, *self._shapes_base]):
+            ours = self.shapes.get(clip_id)
+            changed_here = (ours or []) != self._shapes_base.get(clip_id, [])
+            pick = ours if changed_here else theirs.get(clip_id, ("", []))[1]
+            if pick:
+                merged[clip_id] = pick
+        self.shapes = merged
+        self._shape_movies.update({clip_id: movie for clip_id, (movie, _) in theirs.items()})
+        self._shapes_base = {clip_id: list(shapes) for clip_id, (_, shapes) in theirs.items()}
+        self._shapes_stat = stat
+
+    def _put_shapes(self, clip_id: str, shapes: list[dict]) -> None:
+        if shapes:
+            self.shapes[clip_id] = list(shapes)
+        else:
+            self.shapes.pop(clip_id, None)
+
+    def _write_shapes(self) -> None:
+        """Rewrite the shapes file atomically, clips in labelling order."""
+        with self._writing():
+            order = [c for c in dict.fromkeys([*self._order, *self.shapes]) if self.shapes.get(c)]
+            movie = {c: self._shape_movies.get(c) or (self.rows.get(c) or {}).get("movie_id", "")
+                     for c in order}
+            write_shapes(self.shapes_path, ((c, movie[c], self.shapes[c]) for c in order))
+            self._shapes_base = {c: list(self.shapes[c]) for c in order}
+            self._shapes_stat = _file_stat(self.shapes_path)
+
     @contextmanager
     def _writing(self):
         """Hold the thread and file locks, with memory synced to disk."""
@@ -510,6 +574,7 @@ class AnnotationStore:
 
     def _sync(self) -> None:
         """Merge rows another process wrote: rows changed here win, others take the disk's."""
+        self._sync_shapes()
         stat = self._disk_stat()
         if stat == self._stat:
             return
@@ -598,6 +663,10 @@ class AnnotationStore:
     def get(self, clip_id: str) -> dict | None:
         return self.rows.get(clip_id)
 
+    def shapes_of(self, clip_id: str) -> list[dict]:
+        """The clip's shapes by frame, in movie frames and pixels."""
+        return [dict(s) for s in self.shapes.get(clip_id, [])]
+
     @property
     def done_ids(self) -> set[str]:
         return set(self.rows)
@@ -627,19 +696,26 @@ class AnnotationStore:
         suggestion_shown: bool = False,
         selected_by: Mapping | str | None = None,
         marked_frames: Iterable[int] = (),
+        shapes: Iterable[Mapping] | None = None,
     ) -> dict:
         """Insert or update one clip's annotation and persist it.
 
         ``selected_by`` says why the clip was shown; ``None`` means not recorded.
-        ``marked_frames`` are movie frames."""
+        ``marked_frames`` are movie frames. ``shapes`` replace the clip's shapes in the
+        shapes file, in movie frames and pixels; ``None`` keeps them."""
         clip_id = str(meta["clip_id"])
+        # Checked before writing, so a bad shape fails the record.
+        new_shapes = None if shapes is None else tidy_shapes(shapes)
         with self._writing():
             return self._record(clip_id, meta, values, uncertain, notes, dwell_s,
-                                suggestion, suggestion_shown, selected_by, marked_frames)
+                                suggestion, suggestion_shown, selected_by, marked_frames,
+                                new_shapes)
 
     def _record(self, clip_id, meta, values, uncertain, notes, dwell_s,
-                suggestion, suggestion_shown, selected_by, marked_frames=()) -> dict:
+                suggestion, suggestion_shown, selected_by, marked_frames=(),
+                new_shapes=None) -> dict:
         previous = self.rows.get(clip_id)
+        previous_shapes = list(self.shapes.get(clip_id, []))
 
         row = {
             "clip_id": clip_id,
@@ -699,8 +775,17 @@ class AnnotationStore:
                     self.rows[clip_id] = previous
                 self._order = previous_order
                 raise
+            if new_shapes is not None and new_shapes != previous_shapes:
+                self._shape_movies[clip_id] = str(meta["movie_id"])
+                self._put_shapes(clip_id, new_shapes)
+                try:
+                    self._write_shapes()
+                except BaseException:
+                    self._put_shapes(clip_id, previous_shapes)
+                    raise
             position = self._order.index(clip_id)
-            self._undo_stack.append((clip_id, dict(previous) if previous else None, position))
+            self._undo_stack.append((clip_id, dict(previous) if previous else None, position,
+                                     previous_shapes))
         return row
 
     def _audit_membership(self, clip_id: str, previous: dict | None) -> bool:
@@ -716,7 +801,7 @@ class AnnotationStore:
         with self._writing():
             if not self._undo_stack:
                 return None
-            clip_id, previous, position = self._undo_stack.pop()
+            clip_id, previous, position, previous_shapes = self._undo_stack.pop()
             if previous is None:
                 self.rows.pop(clip_id, None)
                 if clip_id in self._order:
@@ -727,6 +812,9 @@ class AnnotationStore:
                 if clip_id not in self._order:
                     self._order.insert(min(position, len(self._order)), clip_id)
             self.rewrite()
+            if self.shapes.get(clip_id, []) != previous_shapes:
+                self._put_shapes(clip_id, previous_shapes)
+                self._write_shapes()
             return clip_id
 
     def clear(self, clip_id: str) -> None:
@@ -734,11 +822,15 @@ class AnnotationStore:
             if clip_id not in self.rows:
                 return
             position = self._order.index(clip_id) if clip_id in self._order else len(self._order)
-            self._undo_stack.append((clip_id, dict(self.rows[clip_id]), position))
+            previous_shapes = list(self.shapes.get(clip_id, []))
+            self._undo_stack.append((clip_id, dict(self.rows[clip_id]), position, previous_shapes))
             self.rows.pop(clip_id, None)
             if clip_id in self._order:
                 self._order.remove(clip_id)
             self.rewrite()
+            if previous_shapes:
+                self._put_shapes(clip_id, [])
+                self._write_shapes()
 
     # -- helpers ------------------------------------------------------------ #
     @staticmethod

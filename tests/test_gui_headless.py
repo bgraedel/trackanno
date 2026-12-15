@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from trackanno.annotate.clips import ClipStore
+from trackanno.annotate.shapes import read_shapes
 from trackanno.annotate.store import MARKS_COLUMN, AnnotationStore, decode_marks
 from trackanno.config import load_config
 from trackanno.view.overlay import build_clip_view, render_clip_rgb
@@ -463,6 +464,9 @@ class _LockedCsv:
     def get(self, _clip_id):
         return None
 
+    def shapes_of(self, _clip_id):
+        return []
+
     def missing_required(self, _values):
         return []
 
@@ -522,3 +526,303 @@ def test_a_slot_exception_is_logged_not_fatal(app, monkeypatch, capsys) -> None:
     assert "ValueError: boom" in capsys.readouterr().err
     assert "boom" in window.statusBar().currentMessage()
     window.deleteLater()
+
+
+# --------------------------------------------------------------------------- #
+# drawn shapes
+# --------------------------------------------------------------------------- #
+def _at(window, fx: float, fy: float) -> tuple[float, float]:
+    """The cache pixel at fractions ``fx``, ``fy`` of the visible square on screen."""
+    sx, sy, side, _ = window.viewer.canvas._view.source_rect(window.viewer.frame)
+    return sx + fx * side, sy + fy * side
+
+
+def _mouse(window, kind: str, xy, button=None, held: bool = True) -> None:
+    """Send a mouse event to the canvas at cache pixel ``xy`` of the frame on screen."""
+    from qtpy.QtCore import QEvent, QPointF, Qt
+    from qtpy.QtGui import QMouseEvent
+    from qtpy.QtWidgets import QApplication
+
+    canvas = window.viewer.canvas
+    ox, oy, k, sx, sy = canvas._mapping()
+    pos = QPointF(ox + (xy[0] - sx) * k, oy + (xy[1] - sy) * k)
+    button = Qt.LeftButton if button is None else button
+    kinds = {"press": QEvent.MouseButtonPress, "move": QEvent.MouseMove,
+             "release": QEvent.MouseButtonRelease}
+    buttons = button if held and kind != "release" else Qt.NoButton
+    event = QMouseEvent(kinds[kind], pos, canvas.mapToGlobal(pos),
+                        Qt.NoButton if kind == "move" else button, buttons, Qt.NoModifier)
+    QApplication.sendEvent(canvas, event)
+
+
+def _tool(window, name: str) -> None:
+    window.shapes_box.setChecked(True)
+    window._pick_tool([t.name for t in window.cfg.shapes].index(name))
+
+
+def _expected(window, t: int, xy) -> list[list[float]]:
+    origin = window.store.origins(window.order[window.position])[t]
+    return [[round(float(origin[0] + x / window._scale), 2),
+             round(float(origin[1] + y / window._scale), 2)] for x, y in xy]
+
+
+def test_shapes_are_saved_with_the_label_in_movie_frames_and_pixels(app, cfg, window) -> None:
+    clip_id = _current_id(window)
+    start = int(window.store.meta(window.order[window.position])["f_start"])
+    window.set_zoom(2.0)
+    window.follow_combo.setCurrentIndex(1)                    # locked: moves every frame
+    window.viewer.play()
+    window.viewer.seek(4)
+    _tool(window, "point")
+    point = _at(window, 0.3, 0.4)
+    _mouse(window, "press", point)
+    assert not window.viewer.is_playing, "drawing pauses the clip"
+    window.viewer.seek(9)
+    _tool(window, "line")
+    ends = [_at(window, 0.2, 0.2), _at(window, 0.6, 0.35)]
+    _mouse(window, "press", ends[0])
+    _mouse(window, "move", ends[1])
+    _mouse(window, "release", ends[1])
+    _tool(window, "freehand")
+    for i in range(6):
+        _mouse(window, "move" if i else "press", _at(window, 0.2 + 0.1 * i, 0.7 + 0.02 * i))
+    _mouse(window, "release", _at(window, 0.7, 0.8))
+    assert sorted(window.viewer.canvas.shapes) == [4, 9]
+    assert [kind for kind, *_ in window.viewer.canvas.shapes[9]] == ["line", "freehand"]
+
+    group = cfg.categories[0]
+    window.categories.toggle(group.name, group.options[0].name)      # commits, moves on
+    app.processEvents()
+    saved = window.annotations.shapes_of(clip_id)
+    assert "shapes" not in window.annotations.get(clip_id), "not in the CSV"
+    assert clip_id in read_shapes(window.annotations.shapes_path), "but in the shapes file"
+    assert [(s["frame"], s["tool"]) for s in saved] == [
+        (start + 4, "point"), (start + 9, "line"), (start + 9, "freehand")]
+    window.previous_clip()
+    app.processEvents()
+    assert saved[0]["xy"] == _expected(window, 4, [point])
+    assert saved[1]["xy"] == _expected(window, 9, ends)
+    assert len(saved[2]["xy"]) >= 5
+
+    window.follow_combo.setCurrentIndex(0)
+    window.set_zoom(1.0)
+    _, _, xy, *_ = window.viewer.canvas.shapes[9][0]
+    assert np.allclose(xy, ends, atol=0.02 * window._scale), \
+        "the view mode and zoom change the screen, not the shape"
+
+
+def _zigzag(window, smoothing: float) -> tuple[np.ndarray, np.ndarray]:
+    """Drag a zigzag of +-3 screen px across the picture; returns its points and the curve
+    saved, both in screen px."""
+    window.viewer.pause()
+    _tool(window, "freehand")
+    tool = window.cfg.shapes[window._tool_index]
+    window.viewer.canvas.set_tool(tool.kind, tool.color, smoothing)
+    ox, oy, k, sx, sy = window.viewer.canvas._mapping()
+    x0, y0 = _at(window, 0.2, 0.5)
+    pointer = np.array([(x0 + i * 4 / k, y0 + (3 if i % 2 else -3) / k) for i in range(60)])
+    _mouse(window, "press", pointer[0])
+    for xy in pointer[1:]:
+        _mouse(window, "move", xy)
+    _mouse(window, "release", pointer[-1])
+    curve = np.asarray(window._shapes[-1]["xy"])
+    t = window.viewer.frame
+    cache = (curve - window._origins[t]) * window._scale
+    return pointer * k, cache * k
+
+
+def test_freehand_smoothing_trails_the_pointer_and_ends_where_it_was_let_go(app, window) -> None:
+    pointer, raw = _zigzag(window, 0.0)
+    assert np.ptp(raw[5:-5, 1]) > 5.5, "without smoothing the curve follows the pointer"
+    pointer, smooth = _zigzag(window, 10.0)
+    assert np.ptp(smooth[5:-5, 1]) < 0.25 * np.ptp(raw[5:-5, 1]), \
+        "the string absorbs most jitter shorter than itself"
+    assert np.allclose(smooth[0], pointer[0], atol=0.05), "it starts where it was pressed"
+    assert np.allclose(smooth[-1], pointer[-1], atol=0.05), "and catches up on release"
+
+
+def test_a_line_can_be_clicked_end_to_end_and_right_click_stops(app, window) -> None:
+    from qtpy.QtCore import Qt
+
+    window.viewer.pause()
+    _tool(window, "line")
+    a, b, c = _at(window, 0.3, 0.3), _at(window, 0.6, 0.3), _at(window, 0.4, 0.5)
+    _mouse(window, "press", a)
+    _mouse(window, "release", a)
+    assert window._shapes == [], "a click without a drag waits for the other end"
+    _mouse(window, "move", b, held=False)
+    _mouse(window, "press", b)
+    assert [s["kind"] for s in window._shapes] == ["line"]
+
+    _mouse(window, "press", c)
+    _mouse(window, "press", c, button=Qt.RightButton)
+    assert len(window._shapes) == 1, "right click drops the half drawn line"
+    _mouse(window, "press", c, button=Qt.RightButton)
+    assert window._tool_index == -1 and window.viewer.canvas._tool is None
+    _mouse(window, "press", c)
+    assert len(window._shapes) == 1, "without a tool a click draws nothing"
+
+
+def test_the_shapes_toggle_hides_the_tools_and_the_panel_deletes(app, cfg, window) -> None:
+    window.viewer.pause()
+    window.shapes_box.setChecked(False)
+    assert not window.shape_tools.isVisible()
+    window.cycle_tool()                                         # d shows them and picks one
+    assert window.shapes_box.isChecked() and window.shape_tools.isVisible()
+    assert window._tool_index == 0
+    assert "no shapes drawn" in window.shapes_label.text()
+    window.viewer.seek(3)
+    _mouse(window, "press", _at(window, 0.3, 0.3))
+    _mouse(window, "press", _at(window, 0.6, 0.5))
+    assert window.shapes_label.text().count("drop:") == 2
+    window.viewer.seek(0)
+    window.shapes_label.linkActivated.emit("pick:0")
+    assert window.viewer.frame == 3 and window._selected == 0, "goes there and selects it"
+    assert "<b>" in window.shapes_label.text()
+    kept = window._shapes[1]
+    window.shapes_label.linkActivated.emit("drop:0")
+    assert window._shapes == [kept]
+
+    window.shapes_box.setChecked(False)
+    assert window._tool_index == -1 and not window.viewer.canvas.show_shapes
+    assert window.shapes_label.text() == "1 shape drawn, hidden"
+    for _ in range(len(cfg.shapes) + 1):
+        window.cycle_tool()
+    assert window._tool_index == -1, "d steps through the tools, then none"
+
+
+def test_shapes_alone_wait_for_the_label_and_clear_with_it(app, window) -> None:
+    clip_id = _current_id(window)
+    window.viewer.pause()
+    _tool(window, "point")
+    _mouse(window, "press", _at(window, 0.5, 0.5))
+    window.next_clip()
+    app.processEvents()
+    assert not window.annotations.is_done(clip_id), "a required group is still unset"
+    window.previous_clip()
+    app.processEvents()
+    _mouse(window, "press", _at(window, 0.5, 0.5))
+    assert window._shapes
+    window._clear_current()
+    assert window._shapes == [] and window.viewer.canvas.shapes == {}
+
+
+def _on_tool(window, name: str, button, hold_ms: int = 0) -> None:
+    """Press a tool symbol, hold it ``hold_ms``, and let go."""
+    from qtpy.QtCore import QEvent, QPointF, Qt
+    from qtpy.QtGui import QMouseEvent
+    from qtpy.QtTest import QTest
+    from qtpy.QtWidgets import QApplication
+
+    tools = window.shape_tools
+    i = [t.name for t in window.cfg.shapes].index(name)
+    pos = tools._cell(i).center()
+    for kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+        held = button if kind == QEvent.MouseButtonPress else Qt.NoButton
+        QApplication.sendEvent(tools, QMouseEvent(kind, QPointF(pos), tools.mapToGlobal(pos),
+                                                  button, held, Qt.NoModifier))
+        if kind == QEvent.MouseButtonPress and hold_ms:
+            QTest.qWait(hold_ms)
+
+
+def test_holding_the_freehand_symbol_sets_its_smoothing(app, window) -> None:
+    from qtpy.QtCore import Qt
+
+    from trackanno.gui.viewprefs import load_tool_settings
+
+    window.shapes_box.setChecked(True)
+    window._pick_tool(-1)
+    _on_tool(window, "point", Qt.LeftButton, hold_ms=600)
+    assert window.shape_tools.popup is None, "a point has nothing to set"
+    assert window.cfg.shapes[window._tool_index].name == "point", "so holding it picks it"
+
+    _on_tool(window, "freehand", Qt.LeftButton, hold_ms=600)
+    popup = window.shape_tools.popup
+    assert popup is not None and popup.isVisible() and popup.slider is not None
+    assert window.cfg.shapes[window._tool_index].name == "freehand", "holding picks the tool"
+    popup.slider.setValue(25)
+    assert window.viewer.canvas._smoothing == 25.0
+    assert load_tool_settings()["freehand"]["smoothing"] == 25.0, "kept for this user"
+    popup.slider.setValue(0)
+    assert window.viewer.canvas._smoothing == 0.0
+    popup.close()
+
+    _on_tool(window, "freehand", Qt.LeftButton)
+    assert window._tool_index == -1, "a quick click on the active tool still stops it"
+
+
+def test_right_clicking_the_line_symbol_turns_its_arrow_on(app, window) -> None:
+    from qtpy.QtCore import Qt
+
+    from trackanno.gui.viewprefs import load_tool_settings
+
+    window.viewer.pause()
+    _tool(window, "line")
+    ends = [_at(window, 0.3, 0.3), _at(window, 0.6, 0.5)]
+    _mouse(window, "press", ends[0])
+    _mouse(window, "move", ends[1])
+    _mouse(window, "release", ends[1])
+    t = window.viewer.frame
+    assert window.viewer.canvas.shapes[t][-1][3] is False
+
+    _on_tool(window, "line", Qt.RightButton)
+    popup = window.shape_tools.popup
+    assert popup is not None and popup.arrow is not None and popup.slider is None
+    popup.arrow.setChecked(True)
+    popup.close()
+    assert window.viewer.canvas.shapes[t][-1][3] is True, "lines drawn already get the arrow"
+    assert window.viewer.canvas._arrow is True, "and so does the next one"
+    assert load_tool_settings()["line"]["arrow"] is True
+    assert window._shapes[-1]["xy"] == _expected(window, t, ends), "the data keeps its order"
+    _on_tool(window, "line", Qt.RightButton)
+    window.shape_tools.popup.arrow.setChecked(False)
+    window.shape_tools.popup.close()
+
+
+def test_a_shape_is_selected_by_clicking_and_deleted_with_delete(app, cfg, window) -> None:
+    group = cfg.categories[0]
+    window.viewer.pause()
+    window.viewer.seek(5)
+    _tool(window, "line")
+    a, b = _at(window, 0.2, 0.3), _at(window, 0.7, 0.3)
+    _mouse(window, "press", a)
+    _mouse(window, "move", b)
+    _mouse(window, "release", b)
+    assert window._selected == 0, "a new shape is selected"
+    _tool(window, "point")
+    _mouse(window, "press", _at(window, 0.5, 0.7))
+    assert window._selected == 1 and window.viewer.canvas.selected == 1
+
+    window._pick_tool(-1)
+    _mouse(window, "press", _at(window, 0.45, 0.31))            # near the line, off its ends
+    assert window._selected == 0, "a click near a shape selects it"
+    _mouse(window, "press", _at(window, 0.45, 0.5))
+    assert window._selected is None, "a click on nothing drops the selection"
+
+    _mouse(window, "press", _at(window, 0.5, 0.7))
+    assert window._selected == 1
+    window.categories.toggle(group.name, group.options[0].name)
+    app.processEvents()
+    window.previous_clip()
+    app.processEvents()
+    window.viewer.pause()
+    window.viewer.seek(5)
+    _mouse(window, "press", _at(window, 0.5, 0.7))
+    assert window._selected == 1
+    window.delete_selected_shape()
+    assert [s["kind"] for s in window._shapes] == ["line"] and window._selected is None
+    assert window.annotations.is_done(_current_id(window))
+
+    _mouse(window, "press", _at(window, 0.45, 0.3))
+    assert window._selected == 0
+    window._clear_current()                                    # Backspace
+    assert window._shapes == [], "with a shape selected, Backspace deletes the shape"
+    assert window.categories.values()[group.name], "and leaves the label alone"
+
+    _tool(window, "point")
+    _mouse(window, "press", _at(window, 0.5, 0.5))
+    assert window._selected == 0
+    window.viewer.seek(6)
+    assert window._selected is None, "leaving its frame drops the selection"
+    window.delete_selected_shape()
+    assert len(window._shapes) == 1, "and Delete then does nothing"

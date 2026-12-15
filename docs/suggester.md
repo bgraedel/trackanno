@@ -132,4 +132,5 @@ trackanno repair-links --config config.yaml
 It matches orphans to current clips by movie, frame window and crop position. It
 declines a match whose runner-up is within 3 px, two orphans landing on one clip,
 and a clip that already carries a newer label. The CSV is copied to
-`<csv>.bak-N` first; unmatched labels are reported and kept.
+`<csv>.bak-N` first; unmatched labels are reported and kept. Drawn shapes move with their
+labels, after the same backup of the shapes file.

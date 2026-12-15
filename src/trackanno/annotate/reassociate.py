@@ -236,7 +236,7 @@ def apply_reassociation(labels_df: pd.DataFrame, plan: Reassociation) -> pd.Data
 # writing it back
 # --------------------------------------------------------------------------- #
 def backup_labels(path: Path) -> Path:
-    """Copy the annotation CSV to the next free ``.bak-N`` name."""
+    """Copy the annotation CSV, or the shapes file, to the next free ``.bak-N`` name."""
     path = Path(path)
     n = 1
     while True:
@@ -287,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from ..config import ConfigError, load_config
     from .clips import ClipStore
+    from .shapes import rename_clips, shapes_path
     from .store import CsvLockedError, csv_lock
 
     parser = argparse.ArgumentParser(
@@ -333,10 +334,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             backup = backup_labels(csv_path)
             write_labels(csv_path, apply_reassociation(labels, plan))
+            shapes_file, moved = shapes_path(csv_path), None
+            if shapes_file.exists():
+                backup_labels(shapes_file)
+                moved = rename_clips(
+                    shapes_file, {m.old_clip_id: m.new_clip_id for m in plan.matched})
     except CsvLockedError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"{len(plan.matched)} label(s) re-linked; backup at {backup}. Retrain to use them.")
+    if moved is not None:
+        print(f"The shapes of {moved} clip(s) moved with them.")
     return 0
 
 

@@ -5,9 +5,12 @@ Every label is written to the CSV at once, so a session resumes after a crash.
 
 from __future__ import annotations
 
+import html
 import json
 import math
 import time
+
+import numpy as np
 
 from qtpy.QtCore import QEvent, Qt, QTimer, Signal
 from qtpy.QtGui import QKeySequence
@@ -28,6 +31,7 @@ from ..config import FIXED_SETTINGS, Config
 from ..infer.agreement import differs, load_cv_predictions
 from ..video.movies import pixel_size_um
 from ..view.overlay import FOLLOW_LABELS, FOLLOW_MODES, build_clip_view
+from ..annotate.shapes import tidy_shapes
 from ..annotate.store import MARKS_COLUMN, AnnotationStore, decode_marks
 from ..learn.suggest import Suggester
 from .contrast import ContrastBar
@@ -36,8 +40,9 @@ from .prefetch import Prefetcher
 from .theme import compact_button, tokens
 from .kymograph import KymographView
 from .series import SeriesView
+from .shapes import HOW_TO_DRAW, describe, to_cache, to_movie
 from .viewer import SimpleViewer, follow_combo
-from .viewprefs import load_view, save_view
+from .viewprefs import load_tool_settings, load_view, save_tool_setting, save_view
 
 STATE_FILE = ".gui_state.json"
 
@@ -51,6 +56,9 @@ SHUFFLE_SEED = FIXED_SETTINGS["ui.shuffle_seed"]
 KYMO_SMOOTH_PX = FIXED_SETTINGS["ui.kymo_smooth_px"]    # centreline fit tolerance
 SELECT_BATCH_SIZE = FIXED_SETTINGS["suggest.select_batch_size"]
 AUDIT_VISIBLE = FIXED_SETTINGS["suggest.audit_visible"]  # say when a clip is held out
+
+# A saved shape whose tool is no longer in the config.
+UNKNOWN_TOOL_COLOUR = "#CCCCCC"
 
 # Shown in review mode in place of a suggestion.
 REVIEW_SUGGESTION_NOTE = "no suggestion here: this model was fitted on this label"
@@ -86,6 +94,7 @@ class AnnotationWidget(QWidget):
         self.show_contrast = view["show_contrast"]
         self.show_kymograph = view["show_kymograph"]
         self.show_movie = view["show_movie"]
+        self.show_shapes = view["show_shapes"]
         self.follow = view["follow"] if view["follow"] in FOLLOW_MODES else "centred"
         self.zoom = float(min(max(view["view_zoom"], ZOOM_STEPS[0]), ZOOM_STEPS[-1]))
         self._saved_contrast = (view["contrast"], view["gamma"])
@@ -97,6 +106,9 @@ class AnnotationWidget(QWidget):
         self._commit_refused = False
         self._clip = None
         self._boxes = None
+        # The clip's crop origin per frame and its scale, to map shapes to movie pixels.
+        self._origins = None
+        self._scale = 1.0
         self._current_suggestion: dict = {}
         self._suggestion_note = ""
         self._labels_since_train = 0
@@ -197,6 +209,9 @@ class AnnotationWidget(QWidget):
         self.movie_box = self._show_item(
             "movie name", "Name the movie the clip comes from; untick to judge clips blind.",
             self.show_movie, self._on_movie_toggled)
+        self.shapes_box = self._show_item(
+            "shapes (d)", "Show the drawing tools over the clip and the shapes drawn.",
+            self.show_shapes, self._on_shapes_toggled, visible=bool(self.cfg.shapes))
         self.show_menu.addSeparator()
         self.metrics_box = self._show_item(
             "metrics window (m)", "The computed metrics of this clip.",
@@ -260,6 +275,39 @@ class AnnotationWidget(QWidget):
         self.marks_label.setToolTip("Click a frame to go to it, × to unmark it")
         self.marks_label.linkActivated.connect(self._on_mark_link)
 
+        # Shapes drawn on the clip, saved with the label in movie frames and pixels.
+        self._shapes: list[dict] = []
+        self._selected: int | None = None           # index into _shapes
+        self._tool_index = -1
+        self.shapes_label = QLabel("")
+        self.shapes_label.setWordWrap(True)
+        self.shapes_label.setProperty("role", "muted")
+        self.shapes_label.setTextFormat(Qt.RichText)
+        self.shapes_label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.shapes_label.setFocusPolicy(Qt.NoFocus)
+        self.shapes_label.setToolTip("Click a shape to go to its frame and select it, "
+                                     "× to delete it")
+        self.shapes_label.linkActivated.connect(self._on_shape_link)
+        # Tool settings by name: the config's, then what this user set in the window.
+        saved = load_tool_settings()
+        self._tool_settings = {
+            tool.name: {"smoothing": float(tool.smoothing), "arrow": bool(tool.arrow),
+                        **{k: v for k, v in saved.get(tool.name, {}).items()
+                           if k in ("smoothing", "arrow")}}
+            for tool in self.cfg.shapes}
+        self.shape_tools = None
+        if self.cfg.shapes:
+            self.shape_tools = self.viewer.canvas.set_tools(self.cfg.shapes)
+            self.shape_tools.setVisible(self.show_shapes)
+            self.shape_tools.picked.connect(self._pick_tool)
+            self.shape_tools.setting_changed.connect(self._on_tool_setting)
+            for i, tool in enumerate(self.cfg.shapes):
+                self.shape_tools.set_settings(i, self._tool_settings[tool.name])
+        self.viewer.canvas.shape_drawn.connect(self._on_shape_drawn)
+        self.viewer.canvas.shape_clicked.connect(self._select_shape)
+        self.viewer.frame_changed.connect(self._on_frame_for_selection)
+        self.viewer.canvas.tool_dropped.connect(lambda: self._pick_tool(-1))
+
         self.metadata = MetadataPanel()
         self.metadata.set_movie_shown(self.show_movie)
 
@@ -279,6 +327,7 @@ class AnnotationWidget(QWidget):
         side_layout.addWidget(self.uncertain_box)
         side_layout.addWidget(self.notes)
         side_layout.addWidget(self.marks_label)
+        side_layout.addWidget(self.shapes_label)
         side_layout.addSpacing(8)
         side_layout.addWidget(source_title)
         side_layout.addWidget(self.metadata)
@@ -420,6 +469,10 @@ class AnnotationWidget(QWidget):
             bind(seq, lambda: self.metrics_box.setChecked(not self.metrics_box.isChecked()))
         for seq in keys["mark_frame"]:
             bind(seq, self.toggle_mark)
+        for seq in keys["draw"]:
+            bind(seq, self.cycle_tool)
+        for seq in keys["delete_shape"]:
+            bind(seq, self.delete_selected_shape)
 
         for group in self.cfg.categories:
             for option in group.options:
@@ -645,6 +698,12 @@ class AnnotationWidget(QWidget):
 
         self._clip = self.store.clip(index)
         self._boxes = self.store.clip_boxes(index)
+        origins = self.store.origins(index)
+        if origins is None:
+            origins = np.tile([float(meta["crop_x0"]), float(meta["crop_y0"])],
+                              (self._clip.shape[0], 1))
+        self._origins = np.asarray(origins, dtype=float)
+        self._scale = float(meta["scale"])
         view = self._build_view(self._clip.shape[0], self._clip.shape[1])
 
         self.viewer.set_overlay(
@@ -672,6 +731,7 @@ class AnnotationWidget(QWidget):
         self.uncertain_box.setChecked(bool(existing and existing.get("uncertain") == "1"))
         self.notes.setText((existing or {}).get("notes", ""))
         self._set_marks(decode_marks((existing or {}).get(MARKS_COLUMN)))
+        self._set_shapes(self.annotations.shapes_of(clip_id))
         self._suppress_advance = False
         self._current_values = self.categories.values()
 
@@ -813,12 +873,15 @@ class AnnotationWidget(QWidget):
         uncertain = self.uncertain_box.isChecked()
         notes = self.notes.text().strip()
         if existing is None:
-            return not (any(values.values()) or uncertain or notes or self._marks)
+            return not (any(values.values()) or uncertain or notes or self._marks
+                        or self._shapes)
         return (
             all(existing.get(g.name, "") == values.get(g.name, "") for g in self.cfg.categories)
             and existing.get("uncertain", "0") == ("1" if uncertain else "0")
             and existing.get("notes", "") == notes
             and decode_marks(existing.get(MARKS_COLUMN)) == sorted(self._marks)
+            and (self.annotations.shapes_of(str(existing.get("clip_id")))
+                 == tidy_shapes(self._shapes))
         )
 
     def _commit(self) -> bool:
@@ -830,7 +893,7 @@ class AnnotationWidget(QWidget):
         values = self.categories.values()
         uncertain = self.uncertain_box.isChecked()
         notes = self.notes.text().strip()
-        has_any = any(values.values()) or uncertain or notes or self._marks
+        has_any = any(values.values()) or uncertain or notes or self._marks or self._shapes
         existing = self.annotations.get(str(meta["clip_id"]))
         if not has_any:
             # Deselecting everything un-labels the clip.
@@ -873,6 +936,7 @@ class AnnotationWidget(QWidget):
                 suggestion_shown=bool(primary),
                 selected_by=self._served.get(str(meta["clip_id"])),
                 marked_frames=self._marks,
+                shapes=self._shapes,
             )
         except OSError as exc:
             # Report instead of raising out of a Qt slot.
@@ -1043,12 +1107,16 @@ class AnnotationWidget(QWidget):
     def _clear_current(self) -> None:
         if not self.order:
             return
+        if self._selected is not None:
+            self.delete_selected_shape()
+            return
         meta = self.store.meta(self.order[self.position])
         self._suppress_advance = True
         self.categories.clear()
         self.uncertain_box.setChecked(False)
         self.notes.clear()
         self._set_marks(())
+        self._set_shapes(())
         self._suppress_advance = False
         self._current_values = self.categories.values()
         try:
@@ -1099,6 +1167,140 @@ class AnnotationWidget(QWidget):
         elif action == "drop":
             self._set_marks(self._marks - {frame})
 
+    # --------------------------------------------------------------- shapes -- #
+    def cycle_tool(self) -> None:
+        """Pick the next drawing tool, then none; shows the tools if they are hidden."""
+        if not self.cfg.shapes:
+            return
+        if not self.show_shapes:
+            self.shapes_box.setChecked(True)
+            self._pick_tool(0)
+            return
+        following = self._tool_index + 1
+        self._pick_tool(following if following < len(self.cfg.shapes) else -1)
+
+    def _pick_tool(self, index: int) -> None:
+        """Draw with tool ``index`` of ``cfg.shapes``; -1 stops drawing."""
+        self._tool_index = index if 0 <= index < len(self.cfg.shapes) else -1
+        if self.shape_tools is not None:
+            self.shape_tools.set_active(self._tool_index)
+        if self._tool_index < 0:
+            self.viewer.canvas.set_tool(None)
+            return
+        tool = self.cfg.shapes[self._tool_index]
+        settings = self._tool_settings[tool.name]
+        self.viewer.canvas.set_tool(tool.kind, tool.color, settings["smoothing"],
+                                    settings["arrow"])
+        self._status(f"drawing {tool.name}: {HOW_TO_DRAW[tool.kind]}; right click stops", 4000)
+
+    def _on_tool_setting(self, index: int, name: str, value) -> None:
+        """A setting changed in a tool's popup: used at once and kept for this user."""
+        tool = self.cfg.shapes[index]
+        self._tool_settings[tool.name][name] = value
+        save_tool_setting(tool.name, name, value)
+        if index == self._tool_index:
+            self._pick_tool(index)
+        if name == "arrow":
+            self._set_shapes(self._shapes, selected=self._selected)
+        self._status(f"{tool.name}: {describe(tool.kind, self._tool_settings[tool.name])}", 3000)
+
+    def _on_shape_drawn(self, t: int, xy) -> None:
+        """Keep a shape drawn on clip frame ``t`` in movie frames and pixels."""
+        if self._tool_index < 0 or not self.order or self._origins is None:
+            return
+        tool = self.cfg.shapes[self._tool_index]
+        shape = {"frame": self._clip_start() + int(t), "tool": tool.name, "kind": tool.kind,
+                 "xy": to_movie(xy, self._origins[t], self._scale)}
+        self._set_shapes([*self._shapes, shape], selected=len(self._shapes))
+
+    def _select_shape(self, index: int) -> None:
+        """Select shape ``index`` of the clip, or none for -1."""
+        self._set_shapes(self._shapes, selected=index if 0 <= index < len(self._shapes) else None)
+        if self._selected is not None:
+            shape = self._shapes[self._selected]
+            keys = " / ".join(self.cfg.keys.get("delete_shape", [])) or "Backspace"
+            self._status(f"{shape['tool']} on frame {shape['frame'] - self._clip_start() + 1} "
+                         f"selected: {keys} deletes it", 4000)
+
+    def delete_selected_shape(self) -> None:
+        if self._selected is None:
+            return
+        gone = self._selected
+        self._set_shapes(s for i, s in enumerate(self._shapes) if i != gone)
+
+    def _on_frame_for_selection(self, t: int) -> None:
+        """Leaving the selected shape's frame drops the selection."""
+        if self._selected is not None and self.order:
+            if self._shapes[self._selected]["frame"] - self._clip_start() != t:
+                self._set_shapes(self._shapes)
+
+    def _set_shapes(self, shapes, selected: int | None = None) -> None:
+        """The clip's shapes, and the one selected; the viewer draws those in the clip, the
+        side panel lists them."""
+        self._shapes = [dict(s) for s in shapes]
+        self._selected = selected if self.show_shapes else None
+        start = self._clip_start() if self.order else 0
+        n = int(self._clip.shape[0]) if self._clip is not None else 0
+        colours = {tool.name: tool.color for tool in self.cfg.shapes}
+        on_screen: dict[int, list] = {}
+        for index, shape in enumerate(self._shapes):
+            t = shape["frame"] - start
+            if 0 <= t < n:
+                arrow = self._tool_settings.get(shape["tool"], {}).get("arrow", False)
+                on_screen.setdefault(t, []).append((
+                    shape["kind"], colours.get(shape["tool"], UNKNOWN_TOOL_COLOUR),
+                    to_cache(shape["xy"], self._origins[t], self._scale),
+                    shape["kind"] == "line" and arrow, index))
+        self.viewer.set_shapes(on_screen, self.show_shapes, self._selected)
+        self._list_shapes(start, n)
+
+    def _list_shapes(self, start: int, n: int) -> None:
+        if not self.show_shapes:
+            count = len(self._shapes)
+            self.shapes_label.setText(f"{count} shape{'s' * (count != 1)} drawn, hidden")
+            self.shapes_label.setVisible(bool(count))
+            return
+        self.shapes_label.setVisible(True)
+        keys = " / ".join(self.cfg.keys.get("draw", [])) or "unbound"
+        if not self._shapes:
+            self.shapes_label.setText(f"no shapes drawn ({keys} picks a tool)")
+            return
+        t = tokens()
+        link = "text-decoration: none; color: {}"
+
+        def entry(i: int, shape: dict) -> str:
+            text = f'{shape["frame"] - start + 1} {html.escape(shape["tool"])}'
+            if i == self._selected:
+                text = f"<b>{text}</b>"
+            return (f'<a href="pick:{i}" style="{link.format(t["text"])}">{text}</a>&nbsp;'
+                    f'<a href="drop:{i}" style="{link.format(t["muted"])}">×</a>')
+
+        shown = " &nbsp; ".join(entry(i, shape) for i, shape in enumerate(self._shapes)
+                                if 0 <= shape["frame"] - start < n)
+        outside = sum(1 for shape in self._shapes if not 0 <= shape["frame"] - start < n)
+        more = f", and {outside} outside this clip" if outside else ""
+        self.shapes_label.setText(f"shapes ({keys}): &nbsp;{shown or '-'}{more}")
+
+    def _on_shape_link(self, href: str) -> None:
+        """A shape goes to its frame and selects it; its × deletes it."""
+        action, _, value = href.partition(":")
+        index = int(value)
+        if action == "pick":
+            self.viewer.pause()
+            self.viewer.seek(self._shapes[index]["frame"] - self._clip_start())
+            self._select_shape(index)
+        elif action == "drop":
+            self._set_shapes(s for i, s in enumerate(self._shapes) if i != index)
+
+    def _on_shapes_toggled(self, state) -> None:
+        self.show_shapes = bool(self.shapes_box.isChecked())
+        save_view(show_shapes=self.show_shapes)
+        if self.shape_tools is not None:
+            self.shape_tools.setVisible(self.show_shapes)
+        if not self.show_shapes:
+            self._pick_tool(-1)
+        self._set_shapes(self._shapes)
+
     def _write_failed(self, exc: OSError) -> str:
         """A one-line write error with a likely cause."""
         hint = ""
@@ -1118,6 +1320,7 @@ class AnnotationWidget(QWidget):
                 self.uncertain_box.setChecked(bool(existing and existing.get("uncertain") == "1"))
                 self.notes.setText((existing or {}).get("notes", ""))
                 self._set_marks(decode_marks((existing or {}).get(MARKS_COLUMN)))
+                self._set_shapes(self.annotations.shapes_of(clip_id))
                 self._suppress_advance = False
                 self._current_values = self.categories.values()
                 self._paint_review_note(clip_id, existing)
@@ -1443,6 +1646,14 @@ class AnnotationWidget(QWidget):
                     f"<td>&nbsp;{group.name}: {option.name}</td></tr>"
                 )
         lines.append("</table>")
+        if self.cfg.shapes:
+            lines.append("<br><b>Shapes</b> (right click stops drawing)<table>")
+            for tool in self.cfg.shapes:
+                lines.append(
+                    f"<tr><td>{html.escape(tool.name)}</td>"
+                    f"<td>&nbsp;{tool.kind}: {HOW_TO_DRAW[tool.kind]}</td></tr>"
+                )
+            lines.append("</table>")
 
         lines.append(
             "<br><b>Modes</b><br>"

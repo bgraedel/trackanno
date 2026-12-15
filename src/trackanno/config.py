@@ -14,7 +14,8 @@ from typing import Any, Callable, ClassVar
 import yaml
 
 __all__ = ["Config", "ConfigError", "load_config", "CategoryGroup", "CategoryOption",
-           "ModelSource", "RESERVED_GROUP_NAMES", "FIXED_SETTINGS", "VIEW_SETTINGS", "YIELDING_KEYS",
+           "ModelSource", "ShapeTool", "SHAPE_KINDS", "DEFAULT_SHAPE_TOOLS",
+           "RESERVED_GROUP_NAMES", "FIXED_SETTINGS", "VIEW_SETTINGS", "YIELDING_KEYS",
            "SECTIONS", "section_defaults", "effective_values", "schema_keys", "help_for",
            "meta_for"]
 
@@ -94,6 +95,7 @@ VIEW_SETTINGS: dict[str, Any] = {
     "ui.gamma": 1.0,
     "ui.show_kymograph": True,
     "ui.show_movie": True,
+    "ui.show_shapes": False,
 }
 
 # Removed keys, with the reason.
@@ -857,6 +859,35 @@ class CategoryGroup:
         return next((o for o in self.options if o.name == name), None)
 
 
+# point: one click; line: two ends; freehand: a dragged chain of points.
+SHAPE_KINDS = ("point", "line", "freehand")
+
+# Screen pixels a freehand pen trails the pointer by, unless the tool sets its own.
+FREEHAND_SMOOTHING = 10.0
+
+# The tools when config.yaml has no shapes section.
+DEFAULT_SHAPE_TOOLS = [
+    {"name": "point", "kind": "point", "color": "#E7298A"},
+    {"name": "line", "kind": "line", "color": "#A6D854"},
+    {"name": "freehand", "kind": "freehand", "color": "#8DA0CB", "smoothing": 10},
+]
+
+
+@dataclass
+class ShapeTool:
+    """A drawing tool of the annotation window; its shapes are saved under its name."""
+
+    name: str
+    kind: str
+    color: str
+    smoothing: float = 0.0          # freehand: screen px the pen trails the pointer by
+    arrow: bool = False             # line: an arrowhead at the end
+
+    @property
+    def rgb(self) -> tuple[int, int, int]:
+        return _hex_to_rgb(self.color)
+
+
 def _unknown(where: str, given: dict, allowed) -> None:
     for key in sorted(set(given) - set(allowed)):
         _warn(f"ignoring unknown key {where}.{key}")
@@ -909,6 +940,51 @@ def _parse_categories(raw: Any) -> list[CategoryGroup]:
     return groups
 
 
+def _parse_shapes(raw: Any) -> list[ShapeTool]:
+    """The drawing tools; a missing section gives the defaults, an empty list none."""
+    if raw is None:
+        raw = DEFAULT_SHAPE_TOOLS
+    if not isinstance(raw, list):
+        raise ConfigError("shapes must be a list of tools like {name: axis, kind: line}")
+    tools: list[ShapeTool] = []
+    for t in raw:
+        if not isinstance(t, dict):
+            raise ConfigError(f"shape tool {t!r} is not a mapping")
+        name = str(t.get("name", "")).strip()
+        if not name:
+            raise ConfigError("every shape tool needs a 'name'")
+        if any(tool.name == name for tool in tools):
+            raise ConfigError(f"two shape tools are both named {name!r}")
+        _unknown(f"shapes[{name}]", t, ["name", "kind", "color", "smoothing", "arrow"])
+        kind = str(t.get("kind", ""))
+        if kind not in SHAPE_KINDS:
+            raise ConfigError(f"shape tool {name!r}: kind must be one of "
+                              f"{', '.join(SHAPE_KINDS)}")
+        color = str(t.get("color", "#CCCCCC"))
+        try:
+            _hex_to_rgb(color)
+        except ValueError:
+            raise ConfigError(f"shape tool {name!r}: color {color!r} is not a hex colour") from None
+        if "smoothing" in t and kind != "freehand":
+            raise ConfigError(f"shape tool {name!r}: smoothing applies to freehand tools only")
+        smoothing = t.get("smoothing", FREEHAND_SMOOTHING if kind == "freehand" else 0.0)
+        try:
+            smoothing = float(smoothing)
+        except (TypeError, ValueError):
+            smoothing = -1.0
+        if not 0.0 <= smoothing < float("inf"):
+            raise ConfigError(f"shape tool {name!r}: smoothing must be 0 or more screen pixels, "
+                              f"got {t.get('smoothing')!r}")
+        if "arrow" in t and kind != "line":
+            raise ConfigError(f"shape tool {name!r}: arrow applies to line tools only")
+        arrow = t.get("arrow", False)
+        if not isinstance(arrow, bool):
+            raise ConfigError(f"shape tool {name!r}: arrow must be true or false, got {arrow!r}")
+        tools.append(ShapeTool(name=name, kind=kind, color=color, smoothing=smoothing,
+                               arrow=arrow))
+    return tools
+
+
 @dataclass
 class UI(_Section):
     NAME: ClassVar[str] = "ui"
@@ -942,10 +1018,12 @@ DEFAULT_KEYS = {
     "frame_next": ["."],
     "metrics": ["m"],
     "mark_frame": ["f"],
+    "draw": ["d"],
+    "delete_shape": ["Delete"],
 }
 _DEFAULT_KEYS = DEFAULT_KEYS
 # Shortcuts a category option may take; the action then loses that binding.
-YIELDING_KEYS = ("frame_prev", "frame_next", "metrics", "mark_frame")
+YIELDING_KEYS = ("frame_prev", "frame_next", "metrics", "mark_frame", "draw")
 
 
 @dataclass
@@ -970,7 +1048,7 @@ SECTIONS: dict[str, type] = {
     "spectral": Spectral, "suggest": Suggest, "predict": Predict, "clips": Clips,
     "ui": UI, "render": Render,
 }
-_TOP_LEVEL = set(SECTIONS) | {"categories", "keys"}
+_TOP_LEVEL = set(SECTIONS) | {"categories", "keys", "shapes"}
 
 
 @dataclass
@@ -995,6 +1073,7 @@ class Config:
     ui: UI
     keys: dict[str, list[str]]
     render: Render
+    shapes: list[ShapeTool] = field(default_factory=lambda: _parse_shapes(None))
 
     @property
     def is_pose(self) -> bool:
@@ -1061,7 +1140,7 @@ def load_config(path: str | Path | None = None) -> Config:
     sections = {name: cls.parse(_section(data, name), root) for name, cls in SECTIONS.items()}
     keys = _parse_keys(data)
     cfg = Config(path=path, categories=_parse_categories(data.get("categories")),
-                 keys=keys, **sections)
+                 keys=keys, shapes=_parse_shapes(data.get("shapes")), **sections)
 
     # A suggest section without feature_groups or embeddings uses no detector embeddings.
     old = data.get("suggest")

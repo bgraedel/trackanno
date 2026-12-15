@@ -62,7 +62,14 @@ value stops the load with a one-line message.
 shortcut and a `color`. `keys` rebinds the navigation shortcuts
 ([list](annotation.md#shortcuts)). A `keys` binding that is also a category key is
 dropped with a warning; the category keeps the key. The category editor refuses the
-navigation keys but allows `,`, `.`, `m` and `f`.
+navigation keys but allows `,`, `.`, `m`, `f` and `d`.
+
+`shapes` lists the [drawing tools](annotation.md#drawing-shapes), each with a `name`, a
+`kind` (`point`, `line` or `freehand`) and a `color`. A freehand tool also takes
+`smoothing`, the screen pixels its pen trails the pointer by (default 10, 0 for none); a
+line tool takes `arrow` (default false). Both are starting values: changed in the window,
+they are kept per user.
+Without the section there is one tool per kind; an empty list turns drawing off.
 
 ## Fixed settings and view toggles
 
@@ -73,7 +80,7 @@ sets one loads with a warning naming the value in use.
 
 Display toggles of the annotation window (`show_overlay`, `show_skeleton`,
 `show_context_tracks`, `follow`, `view_zoom`, `show_contrast`, `contrast`,
-`gamma`, `show_kymograph`) are per user, kept in `view.ini` in the state directory (`VIEW_SETTINGS` in `config.py`). In
+`gamma`, `show_kymograph`, `show_movie`, `show_shapes`) are per user, kept in `view.ini` in the state directory (`VIEW_SETTINGS` in `config.py`). In
 `config.yaml` they are ignored with a warning.
 
 The state directory is `$TRACKANNO_STATE_DIR`, else `%APPDATA%\trackanno`, else

@@ -6,7 +6,8 @@ from typing import Any
 
 from ..config import VIEW_SETTINGS
 
-__all__ = ["load_pins", "load_view", "save_pins", "save_view"]
+__all__ = ["load_pins", "load_tool_settings", "load_view", "save_pins", "save_tool_setting",
+           "save_view"]
 
 VIEW_FILE = "view.ini"
 
@@ -55,6 +56,28 @@ def load_pins() -> list[str]:
     if isinstance(raw, (list, tuple)):
         raw = ",".join(map(str, raw))
     return [c for c in str(raw or "").split(",") if c]
+
+
+def load_tool_settings() -> dict[str, dict]:
+    """Drawing tool settings set in the window, ``{tool name: {setting: value}}``."""
+    import json
+
+    try:
+        raw = json.loads(str(_store().value("shapes/tools", "") or "{}"))
+        return {str(k): dict(v) for k, v in raw.items()}
+    except (TypeError, ValueError, AttributeError):
+        return {}
+
+
+def save_tool_setting(tool: str, name: str, value) -> None:
+    """Remember one setting of a drawing tool for this user."""
+    import json
+
+    settings = load_tool_settings()
+    settings.setdefault(tool, {})[name] = value
+    store = _store()
+    store.setValue("shapes/tools", json.dumps(settings, sort_keys=True))
+    store.sync()
 
 
 def save_pins(columns: list[str]) -> None:

@@ -163,6 +163,17 @@ categories:
       - {name: track_switch, key: "e", color: "#BB2222"}
 
 
+# --- Drawing tools ------------------------------------------------------------
+# Tools for drawing on a frame of the clip (show > shapes); each shape is saved
+# under its tool's name. kind: point | line | freehand. A freehand pen trails the
+# pointer by `smoothing` screen pixels (0 follows it exactly); a line can take
+# `arrow: true`. Hold or right click a tool in the window to change these.
+shapes:
+  - {name: point,    kind: point,    color: "#E7298A"}
+  - {name: line,     kind: line,     color: "#A6D854"}
+  - {name: freehand, kind: freehand, color: "#8DA0CB", smoothing: 10}
+
+
 # --- Annotation window --------------------------------------------------------
 ui:
   theme: dark           # dark | light | system; applies on next start

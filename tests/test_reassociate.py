@@ -398,6 +398,7 @@ def test_the_command_line_relinks_and_keeps_a_backup(root: Path, capsys) -> None
 
     from trackanno.annotate.clips import ClipStore
     from trackanno.annotate.reassociate import main, write_labels
+    from trackanno.annotate.shapes import read_shapes, shapes_path, write_shapes
     from trackanno.config import load_config
 
     config_path = make_project(root)
@@ -411,6 +412,10 @@ def test_the_command_line_relinks_and_keeps_a_backup(root: Path, capsys) -> None
     csv_path = root / "repair-cli.csv"
     write_labels(csv_path, pd.DataFrame([label_row(o) for o in orphans]))
     original = csv_path.read_bytes()
+    shape = {"frame": int(orphans[0]["f_start"]), "tool": "tip", "kind": "point",
+             "xy": [[1.0, 2.0]]}
+    write_shapes(shapes_path(csv_path), [(str(orphans[0]["clip_id"]),
+                                          str(orphans[0]["movie_id"]), [shape])])
 
     code = main(["--config", str(config_path), "--csv", str(csv_path), "--dry-run"])
     out = capsys.readouterr().out
@@ -427,6 +432,9 @@ def test_the_command_line_relinks_and_keeps_a_backup(root: Path, capsys) -> None
     backup = root / "repair-cli.csv.bak-1"
     assert backup.exists() and backup.read_bytes() == original
     assert backup.name in out, out
+    assert list(read_shapes(shapes_path(csv_path))) == [str(current[0]["clip_id"])]
+    assert (root / "repair-cli.shapes.jsonl.bak-1").exists()
+    assert "shapes of 1 clip(s) moved" in out, out
 
 
 def test_the_trainer_says_how_many_it_ignored(root: Path) -> None:
