@@ -15,6 +15,7 @@ from qtpy.QtWidgets import (
     QMainWindow, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from ... import crash
 from ...config import load_config
 from ...project import (
     CONFIG_NAME, config_path_for, project_status, recent_projects,
@@ -440,6 +441,8 @@ def main(argv: list[str] | None = None) -> int:
     window = Hub(args.project)
     install_excepthook(window)
     window.show()
+    if crash.previous:
+        QMessageBox.warning(window, "trackanno", crash.previous)
     return app.exec_() if hasattr(app, "exec_") else app.exec()
 
 

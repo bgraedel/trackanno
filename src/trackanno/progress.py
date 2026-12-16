@@ -7,6 +7,8 @@ import threading
 import time
 from typing import Callable, Iterable, Iterator
 
+from . import crash
+
 __all__ = ["Cancelled", "Reporter", "ConsoleReporter", "CallbackReporter", "Estimate",
            "NullReporter", "format_duration"]
 
@@ -47,8 +49,10 @@ class Reporter:
                 except TypeError:
                     total = None
             self.stage(label, total)
-        for item in iterable:
+        for done, item in enumerate(iterable):
             self.raise_if_cancelled()
+            if label is not None:
+                crash.note(label, done, total)
             yield item
             self.advance()
 

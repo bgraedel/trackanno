@@ -452,7 +452,7 @@ class Detection(_Section):
                      choices=("pose", "detect"))
     conf: float = knob(0.25, "Minimum detection confidence.", min=0.0, max=1.0)
     device: str = knob("auto", "auto, cpu, mps, or a CUDA index such as 0.")
-    batch: int = knob(8, "Tiles per forward pass; lower it if the GPU runs out of memory.",
+    batch: int = knob(8, "Tiles per forward pass on a GPU; lower it if the GPU runs out of memory.",
                       min=1)
     imgsz: int = knob(640, "Resolution each tile is seen at; match the model's training size.",
                       min=32)

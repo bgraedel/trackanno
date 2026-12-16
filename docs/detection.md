@@ -13,7 +13,9 @@ override the config for one run.
 
 **Device.** `detection.device: auto` takes the first CUDA device, then MPS, then
 the CPU. A named device that is absent is reported and the run uses the CPU. The
-log names the device actually used.
+log names the device actually used. The CPU takes one tile at a time, whatever
+`detection.batch` says. Detection stops with an error when free RAM falls below
+1 GB.
 
 **Tiling.** Each frame is cut into overlapping tiles (`tiling.tile`,
 `tiling.overlap`), run as one batch, mapped back to full-frame coordinates and

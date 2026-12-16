@@ -24,6 +24,10 @@ Long jobs run on a worker thread with a progress bar and a Cancel button. The ba
 estimates the time left in the current step and, for jobs over several movies, in
 the current movie and in all of them, from the pace so far.
 
+If trackanno closes without a message, the next start says which step was
+running and how much RAM was in use. When Python wrote a stack, it is in
+`last-crash.log` in `%APPDATA%\trackanno` (`~/.config/trackanno` elsewhere).
+
 ## New project and presets
 
 *New project...* asks for a project name, where to create it, what to **start

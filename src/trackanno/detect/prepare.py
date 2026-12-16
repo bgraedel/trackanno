@@ -25,6 +25,7 @@ from ..annotate.clips import (
     specs_to_frame, write_clip_cache,
 )
 from ..config import FIXED_SETTINGS, Config, load_config
+from ..crash import check_free_ram
 from ..video.movies import MovieSource, Normalizer, discover_movies, frame_levels
 from ..video.readahead import ReadAhead
 from ..progress import Cancelled, ConsoleReporter, NullReporter, Reporter
@@ -66,6 +67,7 @@ def run_tracking(
     for f, (rgb, row) in reporter.track(frames, f"{movie.id}  detect + track", n_frames):
         if row is not None:
             levels.append(row)
+        check_free_ram(f"at frame {f} of {movie.id}")
         dets = detector.detect(rgb)
         ids, idx = tracker.update(dets)
         if len(ids) == 0:

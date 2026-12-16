@@ -38,7 +38,7 @@ detection:
   task: detect        # pose (keypoints) | detect (boxes only)
   conf: 0.25          # minimum detection confidence
   device: auto        # auto | cpu | mps | a CUDA index such as "0"
-  batch: 8            # tiles per forward pass; lower it if the GPU runs out of memory
+  batch: 8            # tiles per forward pass on a GPU; lower it if the GPU runs out of memory
   imgsz: 640          # resolution each tile is seen at; match the model's training size
   half: false         # fp16 inference on a GPU
 

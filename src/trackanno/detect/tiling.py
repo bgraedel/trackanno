@@ -445,6 +445,10 @@ class TiledDetector:
             _usable, why = cuda_status()
             told += f"; not the GPU: {why}"
             level = "warning"
+        # One tile at a time on the CPU: batching is no faster there and multiplies its RAM.
+        self.batch = 1 if self.device == "cpu" else max(1, int(cfg.detection.batch))
+        if self.batch != cfg.detection.batch:
+            told += f"; detection.batch {cfg.detection.batch} -> {self.batch}"
         if reporter is not None:
             reporter.log(told, level)
         else:
@@ -526,14 +530,14 @@ class TiledDetector:
     def _predict(self, crops: list[np.ndarray], imgsz: int) -> list:
         kwargs = self._predict_kwargs(imgsz)
         out = []
-        for i in range(0, len(crops), self.cfg.detection.batch):
-            out.extend(self.model.predict(crops[i : i + self.cfg.detection.batch], **kwargs))
+        for i in range(0, len(crops), self.batch):
+            out.extend(self.model.predict(crops[i : i + self.batch], **kwargs))
         return out
 
     def _predict_with_features(self, crops: list[np.ndarray], imgsz: int) -> tuple[list, list]:
         """Predict and pool per-detection features per sub-batch, while the hook holds its maps."""
         kwargs = self._predict_kwargs(imgsz)
-        batch = self.cfg.detection.batch
+        batch = self.batch
         results, feats = [], []
         for i in range(0, len(crops), batch):
             chunk = crops[i : i + batch]

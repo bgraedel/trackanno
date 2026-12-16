@@ -49,6 +49,7 @@ trackanno prepare --self-test --tile 320 --movies <id>
 | `default_config.yaml`, `presets/` | the project template and the presets applied to it |
 | `project.py`, `templates.py`, `yamledit.py` | projects, templates, comment-preserving config edits |
 | `progress.py` | progress reporting and cancellation for long jobs |
+| `crash.py` | the crash log, the running-step note and the free-RAM check |
 | `video/` | movie reading (TIFF, ND2) and the shared model registry (`models.py`) |
 | `detect/` | `prepare.py` (the `prepare` command), tiling, tracker backends, detector embeddings |
 | `annotate/` | clip planning and cache (`clips.py`), the annotation CSV (`store.py`), the shapes file (`shapes.py`), `reassociate.py` (`repair-links`) |

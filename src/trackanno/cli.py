@@ -6,6 +6,8 @@ import importlib
 import sys
 from pathlib import Path
 
+from . import crash
+
 # name -> (module, description); imported lazily so the GUI starts fast.
 COMMANDS: dict[str, tuple[str, str]] = {
     "prepare": ("trackanno.detect.prepare", "detect, track and build the clip cache"),
@@ -38,6 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in ("-h", "--help"):
         print(usage())
         return 0
+    report = crash.start()
+    if report:
+        print(report, file=sys.stderr)
     if argv and argv[0] in COMMANDS:
         module = importlib.import_module(COMMANDS[argv[0]][0])
         return module.main(argv[1:])
