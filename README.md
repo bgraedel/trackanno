@@ -47,6 +47,20 @@ conda create -y -p ~/.config/trackanno/qt-libs -c conda-forge --override-channel
 trackanno finds them in that folder by itself. Set `TRACKANNO_QT_LIBS` to use
 another one.
 
+### Container
+
+Each release is also an image with every dependency in it, for Apptainer
+(Singularity) or Docker. The `-cpu` tag leaves out the CUDA wheels.
+
+```bash
+apptainer pull trackanno.sif docker://ghcr.io/bgraedel/trackanno:<tag>
+apptainer run --nv trackanno.sif
+apptainer run --nv --bind /scratch trackanno.sif prepare --config /scratch/proj/config.yaml
+```
+
+`--nv` passes the GPU through. The home folder is mounted by default; `--bind`
+adds the folders that hold the project and the movies.
+
 ## Quick start
 
 1. `trackanno` opens the workflow window.
