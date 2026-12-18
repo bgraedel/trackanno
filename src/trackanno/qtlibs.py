@@ -9,6 +9,8 @@ from pathlib import Path
 
 # Sonames the Qt 6 xcb platform plugin links against.
 XCB_LIBS = (
+    "libxcb.so.1",
+    "libX11-xcb.so.1",
     "libxcb-cursor.so.0",
     "libxcb-icccm.so.4",
     "libxcb-image.so.0",
@@ -29,7 +31,6 @@ CONDA_PACKAGES = (
 )
 
 ENV_PREFIX = "TRACKANNO_QT_LIBS"
-_ENV_TRIED = "_TRACKANNO_QT_LIBS_TRIED"
 
 
 def libs_prefix() -> Path:
@@ -53,18 +54,8 @@ def missing_libs() -> list[str]:
 def _uses_xcb() -> bool:
     platform = os.environ.get("QT_QPA_PLATFORM", "")
     if platform:
-        return platform.startswith("xcb")
+        return "xcb" in platform
     return os.environ.get("XDG_SESSION_TYPE") != "wayland"
-
-
-def hint(missing: list[str]) -> str:
-    prefix = libs_prefix()
-    return (
-        f"trackanno: Qt needs system libraries that are missing: {', '.join(missing)}\n"
-        "Install them once, with the system package manager or without root:\n"
-        f"  conda create -y -p {prefix} -c conda-forge --override-channels {CONDA_PACKAGES}\n"
-        "trackanno then finds them there by itself."
-    )
 
 
 def ensure_qt_libs() -> None:
@@ -77,12 +68,16 @@ def ensure_qt_libs() -> None:
     missing = missing_libs()
     if not missing:
         return
-    lib_dir = libs_prefix() / "lib"
-    if lib_dir.is_dir() and not os.environ.get(_ENV_TRIED):
-        env = dict(os.environ)
-        env[_ENV_TRIED] = "1"
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(
-            p for p in (str(lib_dir), env.get("LD_LIBRARY_PATH", "")) if p
-        )
+    prefix = libs_prefix()
+    lib_dir = str(prefix / "lib")
+    search = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+    if os.path.isdir(lib_dir) and lib_dir not in search:
+        env = {**os.environ, "LD_LIBRARY_PATH": os.pathsep.join([lib_dir, *search])}
         os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], env)
-    print(hint(missing), file=sys.stderr)
+    print(
+        f"trackanno: Qt needs system libraries that are missing: {', '.join(missing)}\n"
+        "Install them once, with the system package manager or without root:\n"
+        f"  conda create -y -p {prefix} -c conda-forge --override-channels {CONDA_PACKAGES}\n"
+        "trackanno then finds them there by itself.",
+        file=sys.stderr,
+    )
