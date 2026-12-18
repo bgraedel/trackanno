@@ -34,11 +34,13 @@ ENV_PREFIX = "TRACKANNO_QT_LIBS"
 
 
 def libs_prefix() -> Path:
-    """The conda prefix holding the libraries: $TRACKANNO_QT_LIBS or the default."""
+    """The conda prefix holding the libraries: $TRACKANNO_QT_LIBS, or qt-libs in the state folder."""
     override = os.environ.get(ENV_PREFIX)
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".local" / "share" / "trackanno" / "qt-libs"
+    from .project import _state_dir
+
+    return _state_dir() / "qt-libs"
 
 
 def missing_libs() -> list[str]:

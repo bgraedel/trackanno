@@ -59,3 +59,9 @@ def test_only_an_x11_window_needs_the_libs(execs, monkeypatch, capsys, platform,
     monkeypatch.setenv("QT_QPA_PLATFORM", platform)
     qtlibs.ensure_qt_libs()
     assert bool(capsys.readouterr().err) is checked
+
+
+def test_the_default_prefix_is_in_the_state_folder(monkeypatch, tmp_path):
+    monkeypatch.delenv(qtlibs.ENV_PREFIX, raising=False)
+    monkeypatch.setenv("TRACKANNO_STATE_DIR", str(tmp_path))
+    assert qtlibs.libs_prefix() == tmp_path / "trackanno" / "qt-libs"

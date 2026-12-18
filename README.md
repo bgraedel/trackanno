@@ -39,7 +39,7 @@ trackanno names the missing ones at startup. Install them with the system
 package manager, or once without root:
 
 ```bash
-conda create -y -p ~/.local/share/trackanno/qt-libs -c conda-forge --override-channels \
+conda create -y -p ~/.config/trackanno/qt-libs -c conda-forge --override-channels \
   xcb-util-cursor xcb-util xcb-util-wm xcb-util-keysyms xcb-util-image \
   xcb-util-renderutil libxkbcommon xorg-libx11 libxcb
 ```
