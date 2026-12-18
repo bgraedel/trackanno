@@ -18,7 +18,7 @@ uv tool install git+https://github.com/bgraedel/trackanno
 trackanno
 ```
 
-uv picks a Python the package supports (3.10 to 3.12) by itself. Append
+uv picks a Python the package supports (3.10 to 3.14) by itself. Append
 `@<commit or tag>` to the URL to install a fixed version. Replace the URL with
 `trackanno` to install from PyPI, or with `.` from a clone. From a clone,
 `uv sync` and `uv run trackanno` work the same way.

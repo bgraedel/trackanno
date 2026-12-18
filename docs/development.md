@@ -84,7 +84,7 @@ trackanno prepare --self-test --tile 320 --movies <id>
 
 ## Packaging notes
 
-* `requires-python >=3.10,<3.13`; `.python-version` pins 3.12.
+* `requires-python >=3.10,<3.15`; `.python-version` pins 3.12.
 * The `cuda` and `cpu` extras are declared as conflicting, so the lockfile holds
   a torch resolution for each. The Windows CUDA index is pinned to `cu128`.
 * `opencv-python` is overridden out of the resolution in favour of
