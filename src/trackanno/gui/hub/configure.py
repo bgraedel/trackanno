@@ -275,18 +275,32 @@ is left untouched.</p>
             return
         _install_shared_model(self, entry, self.cfg.path)
 
-    def _probe_model(self) -> None:
-        """Read the selected checkpoint's metadata off the UI thread."""
-        if self.cfg is None:
-            return
+    def _model_in_use(self) -> Path | None:
+        """The checkpoint detection would run: a shared model's cached file, else paths.model."""
+        spec = getattr(self.cfg, "model", None)
+        # "model.source" in _extra: a browsed .pt replaces the shared model on save.
+        if spec is not None and spec.is_remote and "model.source" not in self._extra:
+            from ...video.models import resolve_model
+
+            try:
+                return resolve_model(self.cfg, allow_download=False)
+            except Exception:
+                return None
         raw = self.form._widgets["paths.model"].value()
         if not raw:
-            return
+            return None
         path = Path(raw)
         if not path.is_absolute():
             path = (self.cfg.path.parent / path).resolve()
+        return path
+
+    def _probe_model(self) -> None:
+        """Read the checkpoint's metadata off the UI thread."""
+        if self.cfg is None:
+            return
+        path = self._model_in_use()
         # Timeout-guarded: is_file() on a share can block.
-        if not _exists(path, "file"):
+        if path is None or not _exists(path, "file"):
             return
         if str(path) == self._probed_model:
             if self._model_info:

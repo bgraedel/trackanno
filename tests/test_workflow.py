@@ -1001,6 +1001,35 @@ def test_the_model_row_offers_a_shared_model(app, hub, config_page) -> None:
         "no amber outline for an unused path")
 
 
+def test_a_shared_model_is_probed_not_the_unused_path(app, hub, config_page, tmp_path,
+                                                      monkeypatch) -> None:
+    """Under a shared model paths.model is unused, so its checkpoint says nothing."""
+    from trackanno.gui.hub import ConfigPage
+    from trackanno.project import write_config
+    from trackanno.video.models import RegistryError
+
+    local = config_page._model_in_use()
+    shared = tmp_path / "shared.pt"
+    shared.write_bytes(b"")
+    monkeypatch.setattr("trackanno.video.models.resolve_model",
+                        lambda cfg, reporter=None, allow_download=True: shared)
+    write_config(hub.cfg.path, {"model.source": "some-model"})
+    hub.open_project(hub.cfg.path)
+    app.processEvents()
+    page = hub.page(ConfigPage)
+    assert page._model_in_use() == shared
+
+    page._extra["model.source"] = ""
+    assert page._model_in_use() == local, "a browsed .pt is about to replace it"
+    del page._extra["model.source"]
+
+    def not_cached(cfg, reporter=None, allow_download=True):
+        raise RegistryError("not cached")
+
+    monkeypatch.setattr("trackanno.video.models.resolve_model", not_cached)
+    assert page._model_in_use() is None, "nothing to read until it is downloaded"
+
+
 def test_the_scan_message_sits_below_the_buttons(hub) -> None:
     from trackanno.gui.hub import PreparePage
 
