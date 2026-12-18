@@ -36,21 +36,25 @@ def usage() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from_command_line = argv is None
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("-h", "--help"):
         print(usage())
         return 0
-    report = crash.start()
-    if report:
-        print(report, file=sys.stderr)
-    if argv and argv[0] in COMMANDS:
-        module = importlib.import_module(COMMANDS[argv[0]][0])
-        return module.main(argv[1:])
-    if argv and not Path(argv[0]).exists():
+    command = argv[0] if argv and argv[0] in COMMANDS else None
+    if command is None and argv and not Path(argv[0]).exists():
         print(usage(), file=sys.stderr)
         print(f"\ntrackanno: unknown command or project {argv[0]!r}", file=sys.stderr)
         return 2
-    qtlibs.ensure_qt_libs()
+    # Before crash.start(): a restart would lose the report it reads.
+    if command is None and not qtlibs.ensure_qt_libs(restart=from_command_line):
+        return 1
+    report = crash.start()
+    if report:
+        print(report, file=sys.stderr)
+    if command:
+        module = importlib.import_module(COMMANDS[command][0])
+        return module.main(argv[1:])
     return importlib.import_module(GUI_MODULE).main(argv)
 
 

@@ -60,26 +60,32 @@ def _uses_xcb() -> bool:
     return os.environ.get("XDG_SESSION_TYPE") != "wayland"
 
 
-def ensure_qt_libs() -> None:
-    """Restart with the libraries on the search path, or say how to install them.
+def ensure_qt_libs(restart: bool = True) -> bool:
+    """Whether Qt can start; restarts with the libraries folder on the search path if needed.
 
     The loader reads LD_LIBRARY_PATH only at process start, hence the restart.
+    ``restart=False`` when the process is not the trackanno command.
     """
     if not sys.platform.startswith("linux") or not _uses_xcb():
-        return
+        return True
     missing = missing_libs()
     if not missing:
-        return
+        return True
     prefix = libs_prefix()
     lib_dir = str(prefix / "lib")
+    conda = f"-y -p {prefix} -c conda-forge --override-channels {CONDA_PACKAGES}"
     search = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-    if os.path.isdir(lib_dir) and lib_dir not in search:
+    if not os.path.isdir(lib_dir):
+        fix = ("Install them once, with the system package manager or without root:\n"
+               f"  conda create {conda}\n"
+               "trackanno then finds them there by itself.")
+    elif lib_dir in search:
+        fix = f"The libraries folder lacks them. Add them:\n  conda install {conda}"
+    elif restart:
         env = {**os.environ, "LD_LIBRARY_PATH": os.pathsep.join([lib_dir, *search])}
         os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], env)
-    print(
-        f"trackanno: Qt needs system libraries that are missing: {', '.join(missing)}\n"
-        "Install them once, with the system package manager or without root:\n"
-        f"  conda create -y -p {prefix} -c conda-forge --override-channels {CONDA_PACKAGES}\n"
-        "trackanno then finds them there by itself.",
-        file=sys.stderr,
-    )
+    else:
+        fix = f"Start with LD_LIBRARY_PATH={lib_dir}"
+    print(f"trackanno: Qt needs system libraries that are missing: {', '.join(missing)}\n{fix}",
+          file=sys.stderr)
+    return False

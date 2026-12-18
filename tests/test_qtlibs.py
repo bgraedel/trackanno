@@ -17,19 +17,24 @@ def execs(monkeypatch, tmp_path):
     monkeypatch.setenv(qtlibs.ENV_PREFIX, str(tmp_path))
     monkeypatch.setattr(qtlibs, "missing_libs", lambda: ["libxcb-cursor.so.0"])
     calls = []
-    monkeypatch.setattr(qtlibs.os, "execve", lambda *a: calls.append(a))
+
+    def execve(*args):
+        calls.append(args)
+        raise SystemExit
+
+    monkeypatch.setattr(qtlibs.os, "execve", execve)
     return calls
 
 
 def test_other_platforms_are_left_alone(monkeypatch, capsys):
     monkeypatch.setattr(qtlibs.sys, "platform", "win32")
     monkeypatch.setattr(qtlibs, "missing_libs", lambda: pytest.fail("checked"))
-    qtlibs.ensure_qt_libs()
+    assert qtlibs.ensure_qt_libs()
     assert capsys.readouterr().err == ""
 
 
 def test_missing_libs_print_the_install_command(execs, tmp_path, capsys):
-    qtlibs.ensure_qt_libs()
+    assert not qtlibs.ensure_qt_libs()
     err = capsys.readouterr().err
     assert "libxcb-cursor.so.0" in err
     assert f"conda create -y -p {tmp_path}" in err
@@ -39,17 +44,27 @@ def test_missing_libs_print_the_install_command(execs, tmp_path, capsys):
 def test_restarts_with_the_installed_libs(execs, tmp_path, monkeypatch):
     (tmp_path / "lib").mkdir()
     monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/lib")
-    qtlibs.ensure_qt_libs()
+    with pytest.raises(SystemExit):
+        qtlibs.ensure_qt_libs()
     (_, _, env), = execs
     assert env["LD_LIBRARY_PATH"].split(qtlibs.os.pathsep) == [str(tmp_path / "lib"), "/opt/lib"]
 
 
-def test_restarts_only_once(execs, tmp_path, monkeypatch, capsys):
+def test_a_folder_that_lacks_a_lib_is_not_tried_twice(execs, tmp_path, monkeypatch, capsys):
     (tmp_path / "lib").mkdir()
     monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path / "lib"))
-    qtlibs.ensure_qt_libs()
+    assert not qtlibs.ensure_qt_libs()
     assert not execs
-    assert "libxcb-cursor.so.0" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "libxcb-cursor.so.0" in err
+    assert f"conda install -y -p {tmp_path}" in err
+
+
+def test_only_the_command_restarts(execs, tmp_path, capsys):
+    (tmp_path / "lib").mkdir()
+    assert not qtlibs.ensure_qt_libs(restart=False)
+    assert not execs
+    assert f"LD_LIBRARY_PATH={tmp_path / 'lib'}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("platform, checked", [

@@ -36,6 +36,14 @@ def test_no_arguments_opens_the_gui(monkeypatch) -> None:
     assert calls == [[]]
 
 
+def test_the_gui_does_not_open_without_its_libraries(monkeypatch) -> None:
+    import trackanno.gui.hub as hub
+
+    monkeypatch.setattr(hub, "main", lambda argv=None: pytest.fail("opened"))
+    monkeypatch.setattr(cli.qtlibs, "ensure_qt_libs", lambda restart: restart)
+    assert cli.main([]) == 1
+
+
 def test_a_project_path_opens_the_gui(monkeypatch, tmp_path) -> None:
     import trackanno.gui.hub as hub
 
