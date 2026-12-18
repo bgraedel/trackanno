@@ -1,10 +1,12 @@
 name: Release image
 
-# A tag v* publishes ghcr.io/<repo>:<tag> (CUDA) and :<tag>-cpu.
+# Started by hand: publishes ghcr.io/<repo>:<tag> (CUDA) and :<tag>-cpu.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag, e.g. v0.1.0
+        required: true
 
 permissions:
   contents: read
@@ -35,4 +37,4 @@ jobs:
           context: .
           push: true
           build-args: EXTRA=${{ matrix.extra }}
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}${{ matrix.suffix }}
+          tags: ghcr.io/${{ github.repository }}:${{ inputs.tag }}${{ matrix.suffix }}

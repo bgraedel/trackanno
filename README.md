@@ -49,17 +49,21 @@ another one.
 
 ### Container
 
-Each release is also an image with every dependency in it, for Apptainer
-(Singularity) or Docker. The `-cpu` tag leaves out the CUDA wheels.
+The `Dockerfile` builds an image with every dependency in it, for Apptainer
+(Singularity) or Docker. `--build-arg EXTRA=cpu` leaves out the CUDA wheels.
 
 ```bash
-apptainer pull trackanno.sif docker://ghcr.io/bgraedel/trackanno:<tag>
+podman build -t trackanno .
+podman save --format docker-archive -o trackanno.tar trackanno
+apptainer build trackanno.sif docker-archive://trackanno.tar
+
 apptainer run --nv trackanno.sif
 apptainer run --nv --bind /scratch trackanno.sif prepare --config /scratch/proj/config.yaml
 ```
 
 `--nv` passes the GPU through. The home folder is mounted by default; `--bind`
-adds the folders that hold the project and the movies.
+adds the folders that hold the project and the movies. The "Release image"
+workflow, started by hand, pushes the same images to ghcr.io.
 
 ## Quick start
 
