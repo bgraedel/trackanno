@@ -34,6 +34,19 @@ uv tool install "trackanno[cuda] @ git+https://github.com/bgraedel/trackanno"
 uv tool install "trackanno[cpu] @ git+https://github.com/bgraedel/trackanno"
 ```
 
+On Linux the window needs the X11 xcb libraries, which a cluster node may lack.
+trackanno names the missing ones at startup. Install them with the system
+package manager, or once without root:
+
+```bash
+conda create -y -p ~/.local/share/trackanno/qt-libs -c conda-forge --override-channels \
+  xcb-util-cursor xcb-util xcb-util-wm xcb-util-keysyms xcb-util-image \
+  xcb-util-renderutil libxkbcommon xorg-libx11 libxcb
+```
+
+trackanno finds them in that folder by itself. Set `TRACKANNO_QT_LIBS` to use
+another one.
+
 ## Quick start
 
 1. `trackanno` opens the workflow window.

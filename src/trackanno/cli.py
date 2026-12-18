@@ -50,6 +50,9 @@ def main(argv: list[str] | None = None) -> int:
         print(usage(), file=sys.stderr)
         print(f"\ntrackanno: unknown command or project {argv[0]!r}", file=sys.stderr)
         return 2
+    from .qtlibs import ensure_qt_libs
+
+    ensure_qt_libs()
     return importlib.import_module(GUI_MODULE).main(argv)
 
 
