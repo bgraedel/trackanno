@@ -8,7 +8,9 @@ from __future__ import annotations
 import html
 import json
 import math
+import os
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -27,12 +29,15 @@ from qtpy.QtWidgets import (
 )
 
 from ..annotate.clips import ClipStore
+from ..annotate.order import StateWriter, base_order, restore, resume_state
 from ..config import FIXED_SETTINGS, Config
 from ..infer.agreement import differs, load_cv_predictions
 from ..video.movies import pixel_size_um
 from ..view.overlay import FOLLOW_LABELS, FOLLOW_MODES, build_clip_view
 from ..annotate.shapes import tidy_shapes
-from ..annotate.store import MARKS_COLUMN, AnnotationStore, decode_marks
+from ..annotate.store import (
+    MARKS_COLUMN, AnnotationStore, decode_marks, encode_provenance, plain_json,
+)
 from ..learn.suggest import Suggester
 from .contrast import ContrastBar
 from .panels import CategoryPanel, MetadataPanel
@@ -44,14 +49,17 @@ from .shapes import HOW_TO_DRAW, describe, to_cache, to_movie
 from .viewer import SimpleViewer, follow_combo
 from .viewprefs import load_tool_settings, load_view, save_tool_setting, save_view
 
+# Where the annotate queue stands, read when the screen opens.
 STATE_FILE = ".gui_state.json"
+# How long closing waits for the last write of it, in seconds.
+STATE_FLUSH_S = 2.0
 
 ZOOM_STEPS = (1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0)
 
 AUTOPLAY = FIXED_SETTINGS["ui.autoplay"]
 LOOP = FIXED_SETTINGS["ui.loop"]
 PREFETCH = FIXED_SETTINGS["ui.prefetch"]                # clips read ahead
-RESUME = FIXED_SETTINGS["ui.resume"]                    # or "last_position"
+RESUME = FIXED_SETTINGS["ui.resume"]                    # or "first_unannotated"
 SHUFFLE_SEED = FIXED_SETTINGS["ui.shuffle_seed"]
 KYMO_SMOOTH_PX = FIXED_SETTINGS["ui.kymo_smooth_px"]    # centreline fit tolerance
 SELECT_BATCH_SIZE = FIXED_SETTINGS["suggest.select_batch_size"]
@@ -62,6 +70,17 @@ UNKNOWN_TOOL_COLOUR = "#CCCCCC"
 
 # Shown in review mode in place of a suggestion.
 REVIEW_SUGGESTION_NOTE = "no suggestion here: this model was fitted on this label"
+
+
+def _usable_record(record) -> bool:
+    """Whether a saved selector record names a clip and can go to the CSV."""
+    if not isinstance(record, dict) or not record.get("clip_id"):
+        return False
+    try:
+        encode_provenance(record)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 class AnnotationWidget(QWidget):
@@ -116,8 +135,17 @@ class AnnotationWidget(QWidget):
         # Bumped on reload; retrains from older generations are dropped.
         self._suggester_generation = 0
         self.suggester = Suggester(cfg) if cfg.suggest.enabled else None
-        # Selector records by clip_id.
+        # The model file behind the queued picks.
+        self._picks_stamp: str | None = None
+        # Picks restored from the last session by this same model: scoring at open keeps them.
+        self._keep_restored = False
+        # Selector records by clip_id, and the queue entries the selector moved.
         self._served: dict[str, dict] = {}
+        self._placed: set[int] = set()
+        # The last queue state saved in annotate mode, to go back to after review mode.
+        self._last_state: dict | None = None
+        self._state_writer = StateWriter(cfg.paths.work_dir / STATE_FILE)
+        self._shut_down = False
 
         self.metrics_window = None
         # Clips in the queue before the metrics window's feature conditions.
@@ -131,12 +159,8 @@ class AnnotationWidget(QWidget):
         # Plain list: a pandas lookup per keypress is slow.
         self._clip_ids: list[str] = store.manifest["clip_id"].astype(str).tolist()
 
-        self._shuffled_index: list[int] = list(store.manifest.index)
-        if cfg.ui.shuffle:
-            # Seeded shuffle against order effects.
-            import random
-
-            random.Random(SHUFFLE_SEED).shuffle(self._shuffled_index)
+        # Seeded shuffle against order effects, the same in every session.
+        self._shuffled_index = base_order(self._clip_ids, SHUFFLE_SEED, cfg.ui.shuffle)
 
         self._build_ui()
         self._bind_shortcuts()
@@ -147,7 +171,10 @@ class AnnotationWidget(QWidget):
 
         self.prefetcher = Prefetcher(store, PREFETCH)
         self._warming = self._warm_selection()
-        self._apply_filters(initial=True)
+        resume = self._read_state()
+        if resume is not None:
+            self._select_movie(resume.get("movie"))
+        self._apply_filters(initial=True, resume=resume)
         if AUTOPLAY:
             self.viewer.play()
 
@@ -482,7 +509,9 @@ class AnnotationWidget(QWidget):
                 )
 
     # -------------------------------------------------------------- filters -- #
-    def _apply_filters(self, initial: bool = False) -> None:
+    def _apply_filters(self, initial: bool = False, resume: dict | None = None) -> None:
+        """Rebuild the queue; ``resume`` is a queue state from ``_usable_state`` to
+        continue from in place of the clip on screen."""
         current_id = None
         if not initial and self.order:
             # Commit first so a half-typed note is kept.
@@ -513,6 +542,8 @@ class AnnotationWidget(QWidget):
             ]
         else:
             self.order = [i for i in self._shuffled_index if i in selected]
+        self._placed = set()
+        self._keep_restored = False
         if not self.order:
             self._show_empty()
             return
@@ -520,31 +551,97 @@ class AnnotationWidget(QWidget):
         index = self.store.index_of(current_id) if current_id is not None else None
         anchor = index if index in selected else None
         if not self.reviewing:
-            self.order = self._queue_with_batch(self.order, anchor)
+            if resume is not None:
+                anchor = self._restore_queue(resume)
+            if not self._keep_restored:
+                self.order = self._queue_with_batch(self.order, anchor)
 
         self.position = 0
         if anchor is not None and anchor in self.order:
             self.position = self.order.index(anchor)
         elif initial and not self.reviewing:
-            self.position = self._resume_position()
+            self.position = self._first_unannotated()
         self._load()
 
-    def _resume_position(self) -> int:
-        if RESUME == "last_position":
-            state_path = self.cfg.paths.work_dir / STATE_FILE
-            if state_path.exists():
-                try:
-                    clip_id = json.loads(state_path.read_text(encoding="utf-8")).get("clip_id")
-                    index = self.store.index_of(clip_id) if clip_id else None
-                    if index in self.order:
-                        return self.order.index(index)
-                except Exception:
-                    pass
+    def _first_unannotated(self) -> int:
         done = self.annotations.done_ids
         for pos, index in enumerate(self.order):
             if self._clip_ids[index] not in done:
                 return pos
         return 0
+
+    # --------------------------------------------------------------- resume -- #
+    def _state_key(self) -> str:
+        """The annotation CSV the saved state belongs to, relative to the work folder."""
+        path = Path(self.annotations.path)
+        try:
+            return Path(os.path.relpath(path, self.cfg.paths.work_dir)).as_posix()
+        except ValueError:          # another drive
+            return path.as_posix()
+
+    def _read_state(self) -> dict | None:
+        """The saved queue state of this CSV, or None."""
+        if RESUME != "last_position":
+            return None
+        try:
+            state = json.loads(
+                (self.cfg.paths.work_dir / STATE_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(state, dict) or not state.get("clip_id"):
+            return None
+        key = self._state_key()
+        # A state without "csv" names no file and is taken as this one's.
+        if state.get("csv", key) != key:
+            return None
+        return self._usable_state(state)
+
+    def _usable_state(self, state: dict) -> dict:
+        """``state`` with its clip's record if usable and the picks the current model made.
+
+        ``legacy`` marks a state naming only the clip, which then moves up to the first
+        unannotated clip.
+        """
+        record = state.get("record")
+        if not (_usable_record(record) and record["clip_id"] == state["clip_id"]):
+            record = None
+        picks = state.get("picks")
+        if not (isinstance(picks, list) and self.cfg.suggest.enabled
+                and self.cfg.suggest.selection_on
+                and state.get("model") == self._suggester_stamp):
+            # None queued, or picked by another model: a new batch replaces them.
+            picks = []
+        return {**state, "legacy": "picks" not in state, "record": record,
+                "picks": [p for p in picks if _usable_record(p)]}
+
+    def _select_movie(self, movie_id) -> None:
+        """Set the movie filter without rebuilding the queue."""
+        found = self.movie_combo.findData(movie_id) if isinstance(movie_id, str) else -1
+        if found < 0:
+            return
+        self.movie_combo.blockSignals(True)
+        self.movie_combo.setCurrentIndex(found)
+        self.movie_combo.blockSignals(False)
+
+    def _restore_queue(self, state: dict) -> int | None:
+        """Put the saved clip and its picks back in the queue; return its entry."""
+        self.order, anchor, records = restore(
+            self.order, self._clip_ids, self.annotations.rows, state,
+            move_alone=state["legacy"])
+        if anchor is not None and state["record"]:
+            self._serve(anchor, state["record"])
+        for record in records:
+            self._serve(self.store.index_of(str(record["clip_id"])), record)
+        if records:
+            # The same model would pick the same clips again.
+            self._picks_stamp = self._suggester_stamp
+            self._keep_restored = True
+        return anchor
+
+    def _serve(self, index: int, record: dict) -> None:
+        """Mark queue entry ``index`` as placed by the selector, for ``record``'s reason."""
+        self._served[self._clip_ids[index]] = record
+        self._placed.add(index)
 
     def _empty_reason(self) -> str:
         """Why the current filter shows nothing."""
@@ -583,13 +680,22 @@ class AnnotationWidget(QWidget):
         self.review_note.setVisible(self.reviewing)
         if self.reviewing:
             self._refresh_fold_answers()
-        self._apply_filters()
+            self._apply_filters()
+        else:
+            # Back from reviewing: annotating goes on where it stopped.
+            last = self._last_state
+            self._apply_filters(resume=None if last is None else self._usable_state(last))
         self._status({
             "annotate": "annotating the clips still to do",
             "review": "reviewing labels, oldest first; Tab jumps to a disagreement",
         }[self.mode], 10000)
 
     # ------------------------------------------------------------ selection -- #
+    @property
+    def _suggester_stamp(self) -> str | None:
+        """The model file the current suggester was loaded from."""
+        return getattr(self.suggester, "model_stamp", None)
+
     def _queue_with_batch(self, order: list[int], anchor: int | None) -> list[int]:
         """``order`` with the selector's picks moved to just after ``anchor`` (or the front).
 
@@ -606,10 +712,11 @@ class AnnotationWidget(QWidget):
             if index is None or index == anchor or index in picked:
                 continue
             picked.append(index)
-            self._served[self._clip_ids[index]] = record
+            self._serve(index, record)
         if not picked:
             return order
         taken = set(picked)
+        self._picks_stamp = self._suggester_stamp
 
         rest = [i for i in order if i not in taken]
         splice = rest.index(anchor) + 1 if anchor is not None else 0
@@ -659,6 +766,9 @@ class AnnotationWidget(QWidget):
 
     def _on_selection_warmed(self, _suggester) -> None:
         self._warming = False
+        if self._keep_restored:
+            self._keep_restored = False
+            return
         self._refresh_selection()
 
     def _refresh_selection(self) -> None:
@@ -677,6 +787,7 @@ class AnnotationWidget(QWidget):
         self.position = self.order.index(anchor)
         # Re-aim prefetch at the new queue.
         self.prefetcher.around(self.order, self.position)
+        self._save_state()
         self._status("model updated: the queue ahead was re-selected", 6000)
 
     # ----------------------------------------------------------- clip load -- #
@@ -740,9 +851,7 @@ class AnnotationWidget(QWidget):
         self._loaded_at = time.time()
         self._update_progress(index, meta, (time.perf_counter() - started) * 1000)
         self.prefetcher.around(self.order, self.position)
-        # The resume point tracks annotate mode only.
-        if not self.reviewing:
-            self._save_state(str(meta["clip_id"]))
+        self._save_state()
 
     def _resuggest(self, clip_id: str) -> None:
         """Set the suggestion and its note for ``clip_id``."""
@@ -833,13 +942,21 @@ class AnnotationWidget(QWidget):
                 f"{self.annotations.path.name}: {len(self.annotations)} rows"
             )
 
-    def _save_state(self, clip_id: str) -> None:
+    def _save_state(self) -> None:
+        """Save where the annotate queue stands, off the GUI thread; review mode leaves it."""
+        if self.reviewing or not self.order or self._shut_down:
+            return
         try:
-            (self.cfg.paths.work_dir / STATE_FILE).write_text(
-                json.dumps({"clip_id": clip_id}), encoding="utf-8"
-            )
-        except OSError:
-            pass
+            state = resume_state(self.order, self.position, self._clip_ids, self._placed,
+                                 self.annotations.rows, self._served,
+                                 filtered=bool(self._conditions()))
+            state.update(csv=self._state_key(), movie=self.movie_combo.currentData(),
+                         model=self._picks_stamp if state["picks"] else None)
+            text = json.dumps(plain_json(state))
+        except (TypeError, ValueError):
+            return
+        self._last_state = state
+        self._state_writer.put(text)
 
     # ------------------------------------------------------------ labelling -- #
     def _on_category_changed(self) -> None:
@@ -1099,6 +1216,7 @@ class AnnotationWidget(QWidget):
             suggester.model_epoch = max(suggester.model_epoch,
                                         getattr(previous, "model_epoch", 0) + 1)
         self.suggester = suggester
+        self._keep_restored = False
         if self.order:
             self._resuggest(self._clip_ids[self.order[self.position]])
             self._paint_suggestion()
@@ -1387,14 +1505,20 @@ class AnnotationWidget(QWidget):
             "no disagreements after this clip", 4000)
 
     def next_unannotated(self) -> None:
+        """Go to the next unannotated clip; after the last, back to the first."""
         self._commit()
         done = self.annotations.done_ids
-        for pos in range(self.position + 1, len(self.order)):
+        count = len(self.order)
+        for step in range(1, count):
+            pos = (self.position + step) % count
             if self._clip_ids[self.order[pos]] not in done:
+                if pos < self.position and self._pending_message is None:
+                    self._pending_message = (
+                        "no unannotated clips after this one: back to the first")
                 self.position = pos
                 self._load()
                 return
-        self._status("no unannotated clips after this one", 3000)
+        self._status("no other unannotated clip in the current filter", 3000)
 
     # -------------------------------------------------------------- toggles -- #
     def _on_overlay_toggled(self, state) -> None:
@@ -1675,6 +1799,8 @@ class AnnotationWidget(QWidget):
 
     # ---------------------------------------------------------------- close -- #
     def shutdown(self) -> None:
+        # A model or scoring that arrives later must not move the saved resume point.
+        self._shut_down = True
         # Release the prefetch thread and cache even if the commit fails.
         try:
             self._commit()
@@ -1685,6 +1811,8 @@ class AnnotationWidget(QWidget):
                 print("[trackanno] prefetch thread did not stop in time")
         self._contrast_timer.stop()
         self._save_contrast()
+        if not self._state_writer.flush(STATE_FLUSH_S):
+            print("[trackanno] the resume point could not be saved in time")
         if self.metrics_window is not None:
             self.metrics_window.hide()
         # Drop views on the cache's memory map so Windows can rewrite it.
