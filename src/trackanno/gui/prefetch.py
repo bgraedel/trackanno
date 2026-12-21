@@ -1,4 +1,4 @@
-"""Background prefetch: touch upcoming clips and read their movies' overlay tables."""
+"""Background prefetch: touch upcoming clips, then read their overlay rows."""
 
 from __future__ import annotations
 
@@ -50,13 +50,15 @@ class Prefetcher:
         while not self._stop:
             self._wake.wait(timeout=0.5)
             self._wake.clear()
-            while not self._stop:
-                with self._lock:
-                    if not self._queue:
-                        break
-                    index = self._queue.popleft()
-                try:
-                    self.store.touch(index)
-                    self.store.warm_boxes(index)
-                except Exception:
-                    pass  # prefetch failures are harmless
+            with self._lock:
+                wanted = list(self._queue)
+                self._queue.clear()
+            # Pixels for every clip first, so a slow overlay read holds none of them up.
+            for step in (self.store.touch, self.store.warm_boxes):
+                for index in wanted:
+                    if self._stop or self._wake.is_set():
+                        break              # stopped, or a newer request
+                    try:
+                        step(index)
+                    except Exception:
+                        pass  # prefetch failures are harmless

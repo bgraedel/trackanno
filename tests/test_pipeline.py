@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import pytest
+from trackanno.annotate.boxes import BOXES_FILE, write_box_file
 from trackanno.annotate.clips import (
     ClipStore, MANIFEST_FILE, build_box_table, choose_crop_size, finalise_geometry,
     plan_clips, specs_to_frame, write_clip_cache,
@@ -205,7 +206,7 @@ def built(tmp_path_factory):
     manifest["source_file"] = str(movie.path)
     manifest["series"] = 0
     manifest["channel"] = 0
-    boxes.to_parquet(out_dir / "clip_boxes.parquet", index=False)
+    write_box_file(boxes, out_dir / BOXES_FILE)
     write_clip_cache(movie, specs, origins, size, out_dir, Normalizer(0.0, 255.0), cfg)
     manifest.to_parquet(out_dir / MANIFEST_FILE, index=False)
 

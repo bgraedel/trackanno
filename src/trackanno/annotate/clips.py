@@ -6,7 +6,6 @@ Pixels are uint8 under one wide mapping per movie; the annotation window sets th
 from __future__ import annotations
 
 import json
-import threading
 import warnings
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -17,6 +16,7 @@ import pandas as pd
 from ..config import FIXED_SETTINGS, Config, Normalize
 from ..video.movies import Normalizer
 from ..video.readahead import ReadAhead
+from .boxes import BoxRows
 
 CROP_FROM = FIXED_SETTINGS["clips.crop_from"]            # bbox: p95 box extent
 SMOOTH_WINDOW = FIXED_SETTINGS["clips.smooth_window"]    # frames, follow: smooth
@@ -32,7 +32,6 @@ __all__ = [
 
 CACHE_FILE = "clips.dat"
 MANIFEST_FILE = "clips.parquet"
-BOXES_FILE = "clip_boxes.parquet"
 ORIGINS_FILE = "clip_origins.npy"
 FEATURES_FILE = "instance_features.npy"
 HEADER_FILE = "cache.json"
@@ -582,10 +581,8 @@ class ClipStore:
             .sort_values(["movie_id", "track_id", "f_start"], kind="stable")
             .reset_index(drop=True)
         )
-        # Overlay tables, read per movie on first use; they grow with the clip count.
-        self._box_tables: dict[str, _BoxTable | None] = {}
-        self._box_locks: dict[str, threading.Lock] = {}
-        self._box_locks_guard = threading.Lock()
+        # Overlay rows, read per clip on first use.
+        self.overlays = BoxRows(self.work_dir)
         self._closed = False
         self._mm: dict[str, np.memmap] = {}
         self._origins: dict[str, np.ndarray | None] = {}
@@ -680,6 +677,7 @@ class ClipStore:
     def close(self) -> None:
         """Release every memory map, so the cache can be rewritten (required on Windows)."""
         self._closed = True
+        self.overlays.close()
         for holder in (self._mm, self._origins):
             for key in list(holder):
                 array = holder.pop(key, None)
@@ -690,53 +688,16 @@ class ClipStore:
                     except Exception:
                         pass
 
-    def clip_boxes(self, index: int) -> pd.DataFrame:
-        """Overlay geometry for one clip, in cache pixel coordinates."""
+    def clip_boxes(self, index: int, wait: bool = True) -> pd.DataFrame | None:
+        """Overlay geometry for one clip, in cache pixel coordinates.
+
+        With ``wait=False`` an older single-table file is read in the background and None
+        comes back until it is in (see :class:`BoxRows`)."""
         m = self.meta(index)
-        table = self._movie_boxes(str(m["movie_id"]))
-        if table is None:
-            return pd.DataFrame()
-        return table.rows_of(int(m["row"]))
+        return self.overlays.rows(str(m["movie_id"]), int(m["row"]), wait=wait)
 
     def warm_boxes(self, index: int) -> None:
-        """Read the overlay table of a clip's movie now, so its first clip does not wait (prefetch)."""
+        """Read a clip's overlay rows ahead of time (prefetch)."""
         if not self._closed:
-            self._movie_boxes(str(self.meta(index)["movie_id"]))
-
-    def _movie_boxes(self, movie_id: str) -> _BoxTable | None:
-        """A movie's overlay table, read once; None when it has none."""
-        with self._box_locks_guard:
-            lock = self._box_locks.setdefault(movie_id, threading.Lock())
-        # Per movie, so a prefetch reading one movie does not hold up another.
-        with lock:
-            if movie_id not in self._box_tables:
-                self._box_tables[movie_id] = _BoxTable.read(
-                    self.work_dir / movie_id / BOXES_FILE)
-            return self._box_tables[movie_id]
-
-
-class _BoxTable:
-    """One movie's overlay rows, in clip row order, sliced per clip."""
-
-    def __init__(self, frame: pd.DataFrame):
-        rows = frame["row"].to_numpy()
-        if rows.size > 1 and bool(np.any(rows[1:] < rows[:-1])):
-            order = np.argsort(rows, kind="stable")
-            frame, rows = frame.take(order), rows[order]
-        self.rows = rows
-        self.frame = frame.drop(columns="row").reset_index(drop=True)
-
-    @classmethod
-    def read(cls, path: Path) -> _BoxTable | None:
-        try:
-            frame = pd.read_parquet(path)
-        except FileNotFoundError:
-            return None
-        return None if frame.empty else cls(frame)
-
-    def rows_of(self, row: int) -> pd.DataFrame:
-        lo = int(np.searchsorted(self.rows, row, side="left"))
-        hi = int(np.searchsorted(self.rows, row, side="right"))
-        if hi <= lo:
-            return pd.DataFrame()
-        return self.frame.iloc[lo:hi].reset_index(drop=True)
+            m = self.meta(index)
+            self.overlays.warm(str(m["movie_id"]), int(m["row"]))

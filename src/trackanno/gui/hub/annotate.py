@@ -11,42 +11,77 @@ from qtpy.QtWidgets import (
 
 from ...annotate.clips import ClipStore
 from ...annotate.store import AnnotationStore
-from ...learn.suggest import MODEL_FILE
+from ...learn.suggest import MODEL_FILE, Suggester, preload_model
+from ...progress import Cancelled
 from ..app import AnnotationWidget
 from .base import Page
 
-# Model file -> the thread unpickling it once, per process.
+OPEN_JOB = "open-annotate"
+# Model file -> the thread unpickling it ahead of the first visit, once per process.
 _MODEL_WARM: dict[str, threading.Thread] = {}
-MODEL_WARM_WAIT_S = 60.0
 
 
 def warm_model(cfg) -> None:
-    """Unpickle the suggestion model off the UI thread, so its imports are done before the panel opens."""
+    """Unpickle the suggestion model off the UI thread; the panel's Suggester takes the result."""
     if not cfg.suggest.enabled:
         return
-    path = cfg.paths.work_dir / MODEL_FILE
-    if str(path) in _MODEL_WARM:
+    path = str(cfg.paths.work_dir / MODEL_FILE)
+    if path in _MODEL_WARM:
         return
 
     def work():
         try:
-            if path.exists():
-                import joblib
-
-                joblib.load(path)
+            preload_model(cfg)
         except Exception:
-            pass                     # the panel reports a bad model when it loads it
+            pass                      # the panel reports a bad model when it loads it
 
     thread = threading.Thread(target=work, name="trackanno-model-warm", daemon=True)
-    _MODEL_WARM[str(path)] = thread
+    _MODEL_WARM[path] = thread
     thread.start()
 
 
-def wait_for_model_warm(cfg) -> None:
-    """Let a running warm-up finish rather than import the same libraries alongside it."""
-    thread = _MODEL_WARM.get(str(cfg.paths.work_dir / MODEL_FILE))
-    if thread is not None and thread.is_alive():
-        thread.join(MODEL_WARM_WAIT_S)
+def wait_for_model_warm() -> None:
+    """Off the UI thread: let a running warm-up finish rather than import alongside it."""
+    for thread in list(_MODEL_WARM.values()):
+        thread.join()
+
+
+class _Opened:
+    """What the panel is built from, read off the UI thread; closed if it is never used."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._dropped = False
+        self.store = self.annotations = self.suggester = None
+
+    def open(self, cfg) -> _Opened:
+        store = ClipStore(cfg.paths.work_dir)
+        try:
+            annotations = AnnotationStore(cfg.paths.csv, cfg)
+            # One thread at a time imports the heavy libraries.
+            wait_for_model_warm()
+            suggester = Suggester(cfg) if cfg.suggest.enabled else None
+            if cfg.is_pose and cfg.n_keypoints >= 2:
+                # The first kymograph's imports: the spline fit and the centerline smoothing.
+                import scipy.interpolate  # noqa: F401
+
+                from ...measure import instantaneous  # noqa: F401
+        except BaseException:
+            store.close()
+            raise
+        with self._lock:
+            if self._dropped:
+                store.close()
+                raise Cancelled()
+            self.store, self.annotations, self.suggester = store, annotations, suggester
+        return self
+
+    def discard(self) -> None:
+        with self._lock:
+            self._dropped = True
+            store, self.store = self.store, None
+        if store is not None:
+            store.close()
 
 
 class AnnotatePage(Page):
@@ -56,6 +91,8 @@ class AnnotatePage(Page):
         self._store = None
         self._annotations = None
         self._built_from = None
+        # The fingerprint a running open job was started for.
+        self._opening_for = None
 
         self.placeholder = QLabel("")
         self.placeholder.setWordWrap(True)
@@ -108,6 +145,8 @@ class AnnotatePage(Page):
         fingerprint = self._fingerprint()
         if self.panel is not None and fingerprint == self._built_from:
             return  # nothing this panel depends on changed
+        if self.bg_running(OPEN_JOB) and fingerprint == self._opening_for:
+            return  # the panel being opened is still the right one
         self._teardown()
         self._built_from = None
         blocker = self.blocker()
@@ -120,29 +159,48 @@ class AnnotatePage(Page):
 
     def refresh_gate(self) -> None:
         # A cache job started: release the panel.
-        if self.hub.cache_job_running and self.panel is not None:
+        if self.hub.cache_job_running and (self.panel is not None or self.bg_running(OPEN_JOB)):
             self._teardown()
             self._built_from = None
             self.placeholder.setText(self.blocker())
             self.stack.setCurrentWidget(self.placeholder)
 
     def ensure_loaded(self) -> None:
-        """Build the panel on first visit (it reads the manifest and starts prefetch)."""
+        """Open the panel on first visit: files are read off the UI thread, then it is built."""
         if self.panel is not None or self.blocker():
             if self.blocker():
                 self.placeholder.setText(self.blocker())
                 self.stack.setCurrentWidget(self.placeholder)
             return
-        wait_for_model_warm(self.cfg)
-        try:
-            self._store = ClipStore(self.cfg.paths.work_dir)
-            self._annotations = AnnotationStore(self.cfg.paths.csv, self.cfg)
-            self.panel = AnnotationWidget(self.cfg, self._store, self._annotations)
-        except Exception as exc:
-            self.placeholder.setText(f"could not open the clip cache:\n{exc}")
-            self.stack.setCurrentWidget(self.placeholder)
+        if self.bg_running(OPEN_JOB):
             return
-        self._built_from = self._fingerprint()
+        self.placeholder.setText("loading the clip cache...")
+        self.stack.setCurrentWidget(self.placeholder)
+        cfg, opened = self.cfg, _Opened()
+        self._opening_for = self._fingerprint()
+        self.run_bg(OPEN_JOB, lambda reporter: opened.open(cfg), done=self._build,
+                    failed=self._open_failed, dropped=opened.discard)
+
+    def _open_failed(self, message: str) -> None:
+        self.placeholder.setText(f"could not open the clip cache:\n{message}")
+        self.stack.setCurrentWidget(self.placeholder)
+
+    def _build(self, opened: _Opened) -> None:
+        """Build the panel on the UI thread from what the open job read."""
+        if self.panel is not None or self.blocker() or self._fingerprint() != self._opening_for:
+            opened.discard()
+            if self.hub.stack.currentWidget() is self:
+                self.ensure_loaded()
+            return
+        try:
+            panel = AnnotationWidget(self.cfg, opened.store, opened.annotations,
+                                     suggester=opened.suggester)
+        except Exception as exc:
+            opened.discard()
+            self._open_failed(str(exc))
+            return
+        self._store, self._annotations, self.panel = opened.store, opened.annotations, panel
+        self._built_from = self._opening_for
         self.panel.status_message.connect(self.status_message)
         # Not refresh_status, which would rebuild this panel; the project total comes from the store.
         self.panel.counts_changed.connect(
@@ -153,6 +211,7 @@ class AnnotatePage(Page):
         self.panel.setFocus()
 
     def _teardown(self) -> None:
+        self._jobs.cancel(OPEN_JOB)
         if self.panel is not None:
             self.panel.shutdown()
             self.stack.removeWidget(self.panel)

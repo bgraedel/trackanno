@@ -92,6 +92,7 @@ predictions) and `annotations.csv`.
 | overlay movies | Export | `trackanno render` |
 | bout statistics | | `trackanno transitions` |
 | re-link orphaned labels | | `trackanno repair-links` |
+| rewrite older overlay tables per clip | | `trackanno upgrade-boxes` |
 
 `trackanno --help` lists the commands and `trackanno <command> --help` their
 options. Every command takes `--config PATH`. The GUI and the CLI call the same

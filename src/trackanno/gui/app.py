@@ -11,6 +11,7 @@ import math
 import time
 
 import numpy as np
+import pandas as pd
 
 from qtpy.QtCore import QEvent, Qt, QTimer, Signal
 from qtpy.QtGui import QKeySequence
@@ -72,8 +73,11 @@ class AnnotationWidget(QWidget):
     model_refreshed = Signal()             # a new model is in place
     suggester_built = Signal(object, int)  # retrained suggester, its generation
     selection_warmed = Signal(object)
+    boxes_ready = Signal(str)              # a movie's older overlay table is in
 
-    def __init__(self, cfg: Config, store: ClipStore, annotations: AnnotationStore, parent=None):
+    def __init__(self, cfg: Config, store: ClipStore, annotations: AnnotationStore, parent=None,
+                 suggester: Suggester | None = None):
+        """``suggester`` is one already loaded off the UI thread; built here when None."""
         super().__init__(parent)
         self.cfg = cfg
         self.store = store
@@ -106,6 +110,12 @@ class AnnotationWidget(QWidget):
         self._commit_refused = False
         self._clip = None
         self._boxes = None
+        # The shown clip's overlay rows are still being read.
+        self._boxes_pending = False
+        # The thread importing scipy for the kymograph, until the first kymograph.
+        self._spline_warm = None
+        # Overlay notes already on the status line: ("problem", movie) or ("older", "").
+        self._box_notes: set[tuple[str, str]] = set()
         # The clip's crop origin per frame and its scale, to map shapes to movie pixels.
         self._origins = None
         self._scale = 1.0
@@ -115,7 +125,9 @@ class AnnotationWidget(QWidget):
         self._retrain_thread = None
         # Bumped on reload; retrains from older generations are dropped.
         self._suggester_generation = 0
-        self.suggester = Suggester(cfg) if cfg.suggest.enabled else None
+        if suggester is None and cfg.suggest.enabled:
+            suggester = Suggester(cfg)
+        self.suggester = suggester
         # Selector records by clip_id.
         self._served: dict[str, dict] = {}
 
@@ -144,6 +156,8 @@ class AnnotationWidget(QWidget):
         self.model_refreshed.connect(self._refresh_selection)
         self.suggester_built.connect(self._adopt_suggester)
         self.selection_warmed.connect(self._on_selection_warmed)
+        self.boxes_ready.connect(self._on_boxes_ready)
+        store.overlays.on_ready = self.boxes_ready.emit
 
         self.prefetcher = Prefetcher(store, PREFETCH)
         self._warming = self._warm_selection()
@@ -697,7 +711,10 @@ class AnnotationWidget(QWidget):
         meta = self.store.meta(index)
 
         self._clip = self.store.clip(index)
-        self._boxes = self.store.clip_boxes(index)
+        # An older overlay table is read in the background; the clip shows without it.
+        boxes = self.store.clip_boxes(index, wait=False)
+        self._boxes_pending = boxes is None
+        self._boxes = pd.DataFrame() if boxes is None else boxes
         origins = self.store.origins(index)
         if origins is None:
             origins = np.tile([float(meta["crop_x0"]), float(meta["crop_y0"])],
@@ -717,6 +734,7 @@ class AnnotationWidget(QWidget):
 
         self.metadata.update_from(meta, self.store.origins(index))
         self._update_kymograph(self._boxes, meta)
+        self._note_boxes(str(meta["movie_id"]))
         self._sync_metrics()
         self._update_series()
 
@@ -743,6 +761,36 @@ class AnnotationWidget(QWidget):
         # The resume point tracks annotate mode only.
         if not self.reviewing:
             self._save_state(str(meta["clip_id"]))
+
+    def _on_boxes_ready(self, movie_id: str) -> None:
+        """Draw the overlay of the clip on screen once its movie's table is in."""
+        if not (self._boxes_pending and self.order and self._clip is not None):
+            return
+        index = self.order[self.position]
+        meta = self.store.meta(index)
+        if str(meta["movie_id"]) != movie_id:
+            return
+        boxes = self.store.clip_boxes(index, wait=False)
+        if boxes is None:
+            return
+        self._boxes_pending = False
+        self._boxes = boxes
+        self._refresh_view()
+        self._update_kymograph(self._boxes, meta)
+        self._note_boxes(movie_id)
+
+    def _note_boxes(self, movie_id: str) -> None:
+        """Say once why an overlay is missing (per movie) or slow (per session)."""
+        problem = self.store.overlays.problem(movie_id)
+        if problem and ("problem", movie_id) not in self._box_notes:
+            self._box_notes.add(("problem", movie_id))
+            self._status(f"no overlay for {movie_id}: {problem}", 10000)
+        elif self._boxes_pending and ("older", "") not in self._box_notes:
+            self._box_notes.add(("older", ""))
+            self._status(
+                f"loading the overlay of {movie_id}: this older cache is read a movie at a "
+                f"time; trackanno upgrade-boxes --config {self.cfg.path} reads it per clip",
+                15000)
 
     def _resuggest(self, clip_id: str) -> None:
         """Set the suggestion and its note for ``clip_id``."""
@@ -1042,8 +1090,9 @@ class AnnotationWidget(QWidget):
             except Exception:
                 pass          # surfaces at first use
 
-        threading.Thread(target=work, name="trackanno-spline-warm",
-                         daemon=True).start()
+        self._spline_warm = threading.Thread(target=work, name="trackanno-spline-warm",
+                                             daemon=True)
+        self._spline_warm.start()
 
     def _update_kymograph(self, boxes, meta=None) -> None:
         """Recompute the kymograph for the clip on screen, unless a plot covers it."""
@@ -1051,6 +1100,10 @@ class AnnotationWidget(QWidget):
             return
         from ..measure.kymograph import chain_from_edges, kymograph_from_boxes
 
+        # Two threads importing scipy at once can leave it half imported.
+        if self._spline_warm is not None:
+            self._spline_warm.join()
+            self._spline_warm = None
         # The skeleton's chain order sets the sign of the chart; node 0 is the Head, not flagellum.
         order = chain_from_edges(self.cfg.n_keypoints, self.cfg.keypoints.edge_idx)
         order = [i for i in order if i != 0]
@@ -1681,6 +1734,7 @@ class AnnotationWidget(QWidget):
         except Exception as exc:
             print(f"[trackanno] could not save the last clip: {exc}")
         finally:
+            self.store.overlays.on_ready = None
             if not self.prefetcher.stop():
                 print("[trackanno] prefetch thread did not stop in time")
         self._contrast_timer.stop()
