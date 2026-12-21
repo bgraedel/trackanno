@@ -99,6 +99,8 @@ clips:
   pad: 1.6            # crop side is the box extent times this
   crop_size: auto     # cache crop size; auto is the p99 of what is needed
   min_clip_frames: 40 # detected frames a window needs to become a clip
+  storage: raw        # raw | h264: lossy video, several times smaller
+  crf: 18             # h264 quality (x264 CRF): lower keeps more; 0 is lossless
 
 
 # --- Detector embeddings, saved during detection ------------------------------

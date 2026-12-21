@@ -38,7 +38,7 @@ def test_every_field_reaches_exactly_one_tab(app) -> None:
     from trackanno.gui.configform import FIELDS, GROUPS, ConfigForm
 
     defined = [f"{section}.{key}" for section, key, *_ in FIELDS]
-    assert 25 <= len(defined) <= 52, f"the form stays short: {len(defined)}"
+    assert 25 <= len(defined) <= 53, f"the form stays short: {len(defined)}"
     assert all(tip for *_, tip, _e in FIELDS), "every field has help from the schema"
     assert len(defined) == len(set(defined)), (
         f"no field is defined twice: {sorted({d for d in defined if defined.count(d) > 1})}")

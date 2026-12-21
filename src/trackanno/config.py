@@ -824,6 +824,14 @@ class Clips(_Section):
                                 "needed.", special=("auto",), min=1)
     min_clip_frames: int = knob(40, "Detected frames a window needs to become a clip.",
                                 min=1)
+    storage: str = knob("raw", "How clip pixels are kept: raw, or h264 video, lossy and about "
+                        "six times smaller. Only the annotation window shows clip pixels; "
+                        "measurements and features come from the tracks. Applies to clips cut "
+                        "from now on; `trackanno clip-storage` converts those already cut.",
+                        choices=("raw", "h264"))
+    crf: int = knob(18, "h264 quality, x264's CRF: lower keeps more detail and takes more disk; "
+                    "0 is lossless. At 18 the error stayed below the camera noise of the movies "
+                    "tested.", min=0, max=51)
 
     def _check(self, raw: dict) -> None:
         if "stride" not in raw:

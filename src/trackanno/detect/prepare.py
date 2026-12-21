@@ -20,7 +20,7 @@ import pandas as pd
 from ..annotate.clips import (
     DETECT_FILE, DONE_FILE, FEATURES_FILE, MANIFEST_FILE, NORM_FILE, TRACKS_FILE,
     BOXES_FILE,
-    StagedWrite, build_box_table, cache_normalizer, choose_crop_size,
+    StagedWrite, build_box_table, cache_bytes, cache_normalizer, choose_crop_size,
     finalise_geometry, plan_clips,
     specs_to_frame, write_clip_cache,
 )
@@ -707,6 +707,7 @@ def cut_movie(
             movie, specs, origins, size, out_dir, cache_normalizer(movie, detected_norm), cfg,
             progress=lambda it: reporter.track(it, f"{movie.id}  cutting clips"),
             staged=staged,
+            encode_progress=lambda it: reporter.track(it, f"{movie.id}  compressing clips"),
         )
         manifest.to_parquet(staged.path(MANIFEST_FILE), index=False)
     except BaseException:
@@ -736,7 +737,7 @@ def cut_movie(
     _write_json(out_dir / DONE_FILE, info)
 
     if specs:
-        mb = len(specs) * cfg.clips.frames * size * size / 1e6
+        mb = cache_bytes(out_dir) / 1e6
         reporter.log(
             f"-> {n_tracks} tracks, {len(specs)} clips, crop {size}px "
             f"({mb:.0f} MB cache) in {info['seconds']:.0f}s"

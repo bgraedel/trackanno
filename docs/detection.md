@@ -50,15 +50,66 @@ In `work/<movie_id>/`:
 | `clips.parquet` | one row per clip, with its crop rectangle and scale |
 | `clip_boxes.parquet` | overlay geometry in cache coordinates |
 | `clips.dat` | cropped pixels, uncompressed `uint8` memmap |
+| `clips.h264`, `clip_offsets.npy`, `clip_storage.json` | the same pixels as H.264 video, instead of `clips.dat` ([Clip storage](#clip-storage)) |
 | `cache.json` | cache header, with the raw intensities of 0 and 255 |
 | `prepare_done.json` | clip-stage marker; re-running skips finished movies |
 
-The cache is uncompressed so a clip loads with one contiguous read. Keep
+By default the cache is uncompressed so a clip loads with one contiguous read. Keep
 `paths.work_dir` on a local disk; `trackanno prepare` warns when it is on a
 network share.
 
 Each movie is committed at once: files are written beside their final names and
 renamed at the end, so a cancelled run leaves the previous cache intact.
+
+## Clip storage
+
+`clips.storage` sets how clip pixels are kept on disk:
+
+| value | files | size | reading a clip |
+|---|---|---|---|
+| `raw` (default) | `clips.dat` | 1 byte per pixel | one contiguous read |
+| `h264` | `clips.h264`, `clip_offsets.npy`, `clip_storage.json` | 1/6 to 1/8 at `crf: 18` | 70 to 110 ms to decode on Windows; the clips ahead are decoded in the background |
+
+h264 is lossy. Only the annotation window shows clip pixels: beat measurements,
+features, the kymograph, suggestions, predictions and rendered movies come from the
+tracks and the original movies, and do not change. What changes is what the
+annotator sees. `clips.crf` trades size against error (x264's CRF, 0 to 51):
+
+| `crf` | size vs raw | pixel error vs camera noise |
+|---|---|---|
+| 0 | 1/1.7 to 1/2 | none, lossless |
+| 12 | 1/3 to 1/4 | 0.3 |
+| 18 | 1/6 to 1/8 | 0.65 |
+| 23 | 1/30 to 1/70 | 1.0 to 1.05; the noise is smoothed away, then fine detail |
+| 28 | 1/160 to 1/250 | 1.1 to 1.25; blocky background |
+
+Measured on 56 clips each of two real projects (RMS error over the frame-to-frame
+noise of the background, 4 to 5 of 256 levels). On simulated beating cells, `crf: 18`
+kept 96% or more of the flagellum's frame-to-frame signal and left it no further from
+the noise-free cell than the raw clip was; at 23 that fell to 89% and the error passed
+the noise.
+
+The setting applies to movies cut from then on; a project can hold movies of both
+kinds. An h264 cut writes the raw cache first and encodes it, so it needs the raw
+size free while it runs. To convert movies already cut, close the annotation window
+and run
+
+```bash
+trackanno clip-storage                   # to clips.storage at clips.crf
+trackanno clip-storage --to raw          # back to uncompressed
+trackanno clip-storage --to h264 --crf 23 --movies ID
+```
+
+Raw to h264 encodes `clips.dat`. Back to raw, or to another `crf`, cuts the clips
+again from the original movie with the recorded crops and intensity mapping, so it
+needs the movie and the raw cache comes back byte for byte. Clip ids, labels,
+`cache.json` and features stay as they are. A cache without `intensity` in its
+`cache.json` predates that record and needs `trackanno prepare --stage clips --force`
+instead.
+
+`clips.h264` holds each clip as a greyscale H.264 stream, back to back, each starting
+with a keyframe; `clip_offsets.npy` says where each starts. The encoder is the ffmpeg
+that `imageio-ffmpeg` installs, so there is nothing else to install.
 
 ## Crops
 
@@ -123,7 +174,7 @@ Security rules, since loading a checkpoint runs code:
 | stage | writes | needs |
 |---|---|---|
 | `--stage detect` | `norm.json`, `tracks.parquet`, `instance_features.npy`, `detect_done.json` | the model, a GPU |
-| `--stage clips` | `clips.dat`, `clips.parquet`, `clip_boxes.parquet`, `cache.json`, `prepare_done.json` | the movie |
+| `--stage clips` | `clips.dat` (or the h264 files), `clips.parquet`, `clip_boxes.parquet`, `cache.json`, `prepare_done.json` | the movie |
 
 Only the first group has to travel.
 
