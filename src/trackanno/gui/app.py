@@ -696,7 +696,18 @@ class AnnotationWidget(QWidget):
         index = self.order[self.position]
         meta = self.store.meta(index)
 
-        self._clip = self.store.clip(index)
+        try:
+            self._clip = self.store.clip(index)
+        except Exception as exc:
+            # An h264 clip that will not decode: blank it so nothing is labelled against
+            # the previous clip's pixels; _commit saves nothing while _clip is None.
+            self._clip = self._boxes = None
+            if hasattr(self.viewer, "clear"):
+                self.viewer.clear()
+            self.contrast.clear()
+            self._status(f"clip {meta['clip_id']} could not be read, so nothing is saved for "
+                         f"it: {exc}")
+            return
         self._boxes = self.store.clip_boxes(index)
         origins = self.store.origins(index)
         if origins is None:
@@ -887,7 +898,7 @@ class AnnotationWidget(QWidget):
     def _commit(self) -> bool:
         """Write the clip on screen. ``_commit_refused`` says whether input was kept back."""
         self._commit_refused = False
-        if not self.order:
+        if not self.order or self._clip is None:
             return False
         meta = self.store.meta(self.order[self.position])
         values = self.categories.values()

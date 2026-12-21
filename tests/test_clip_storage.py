@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 import warnings
 from pathlib import Path
 
@@ -56,6 +58,26 @@ def _cut(cfg, movie_id: str) -> Path:
     return out
 
 
+def _cut_nothing(cfg, movie_id: str) -> Path:
+    """Cut a movie in which no track made a clip."""
+    movie = open_movie(cfg, movie_id)
+    try:
+        out = cfg.movie_dir(movie.id)
+        out.mkdir(parents=True, exist_ok=True)
+        write_clip_cache(movie, [], np.zeros((0, cfg.clips.frames, 2)), 96, out,
+                         Normalizer(0.0, 255.0), cfg)
+        specs_to_frame([]).to_parquet(out / MANIFEST_FILE, index=False)
+    finally:
+        movie.close()
+    return out
+
+
+def _edit_header(out: Path, **movie) -> None:
+    header = json.loads((out / HEADER_FILE).read_text(encoding="utf-8"))
+    header["movie"].update(movie)
+    (out / HEADER_FILE).write_text(json.dumps(header), encoding="utf-8")
+
+
 def _clips(store: ClipStore, movie_id: str) -> list[np.ndarray]:
     rows = store.manifest.index[store.manifest["movie_id"] == movie_id]
     order = store.manifest.loc[rows, "row"].to_numpy()
@@ -102,6 +124,18 @@ def test_a_raw_cut_writes_only_what_it_always_wrote(tmp_path: Path) -> None:
         store.close()
 
 
+def test_the_form_caps_the_quality_where_the_config_does(app) -> None:
+    from dataclasses import fields
+
+    from trackanno.config import Clips
+    from trackanno.gui.configform import ConfigForm
+
+    meta = next(f.metadata for f in fields(Clips) if f.name == "crf")
+    form = ConfigForm("all")
+    spin = form._widgets["clips.crf"]
+    assert (spin.minimum(), spin.maximum()) == (meta["min"], meta["max"]) == (0, 51)
+
+
 def test_the_feature_key_ignores_how_pixels_are_stored(tmp_path: Path) -> None:
     from trackanno.measure.clipfeatures import feature_cache_key
 
@@ -137,6 +171,30 @@ def test_h264_reads_back_as_the_same_array(tmp_path: Path) -> None:
     finally:
         raw.close()
         h264.close()
+
+
+def test_encoding_keeps_a_bounded_number_of_clips_ahead(tmp_path: Path, monkeypatch) -> None:
+    """A slow disk must not let encoded clips pile up in memory."""
+    requested: list[int] = []
+    ahead: list[int] = []
+    monkeypatch.setattr(clipcodec, "encode", lambda clip, crf: bytes([clip[0, 0, 0]]))
+
+    def read(row: int) -> np.ndarray:
+        requested.append(row)
+        return np.full((1, 1, 1), row % 256, np.uint8)
+
+    def slow_writer(rows):
+        for row in rows:
+            time.sleep(0.002)
+            ahead.append(max(requested, default=row) - row)
+            yield row
+
+    written = clipcodec.encode_file(read, 200, 18, tmp_path / "v.h264", tmp_path / "o.npy",
+                                    slow_writer)
+    assert written == 200 and sorted(requested) == list(range(200))
+    assert max(ahead) <= clipcodec.AHEAD, f"{max(ahead)} clips ahead"
+    assert (tmp_path / "v.h264").read_bytes() == bytes(r % 256 for r in range(200))
+    assert np.array_equal(np.load(tmp_path / "o.npy"), np.arange(201))
 
 
 def test_crf_0_is_lossless_at_any_size() -> None:
@@ -293,6 +351,165 @@ def test_a_failed_conversion_leaves_the_cache_as_it_was(tmp_path: Path, monkeypa
     with pytest.raises(RuntimeError, match="out of disk"):
         convert_movie(cfg, "first", "h264", 18)
     assert _files(out) == before
+
+
+def test_a_movie_without_clips_is_left_as_it_is(tmp_path: Path, capsys) -> None:
+    from trackanno.annotate.clipstorage import convert_movie, main
+
+    path = _project(tmp_path / "p")
+    cfg = load_config(path)
+    _cut(cfg, "first")
+    empty = _cut_nothing(cfg, "second")
+    before = _files(empty)
+    assert convert_movie(cfg, "second", "h264", 18)["skipped"] == "no clips"
+    assert main(["--config", str(path), "--to", "h264"]) == 0, capsys.readouterr()
+    assert "2 of 2 movies stored as h264" in capsys.readouterr().out
+    assert _files(empty) == before
+
+
+def test_a_recut_refuses_a_movie_other_than_the_source(tmp_path: Path) -> None:
+    from trackanno.annotate.clipstorage import convert_movie
+
+    cfg = load_config(_project(tmp_path / "p"))
+    out = _cut(cfg, "first")
+    convert_movie(cfg, "first", "h264", 18)
+    kept = _files(out)
+    header = json.loads((out / HEADER_FILE).read_text(encoding="utf-8"))["movie"]
+    for change, said in (({"channel": 1}, "channel 1"),
+                         ({"n_frames": header["n_frames"] + 5}, "n_frames"),
+                         ({"source_file": "D:\\data\\other.tif"}, "other.tif")):
+        _edit_header(out, **{**header, **change})
+        with pytest.raises(ValueError, match=said):
+            convert_movie(cfg, "first", "raw", 18)
+        assert _files(out) == {**kept, HEADER_FILE: (out / HEADER_FILE).read_bytes()}
+
+    # The same file under another folder, as on the cluster, is the same source.
+    _edit_header(out, **{**header, "source_file": "/cluster/videos/first.tif"})
+    assert convert_movie(cfg, "first", "raw", 18)["to"] == "raw"
+
+
+def test_one_unreadable_movie_does_not_stop_the_rest(tmp_path: Path, capsys) -> None:
+    import pandas as pd
+
+    from trackanno.annotate.clipstorage import convert_movie, main
+
+    path = _project(tmp_path / "p")
+    cfg = load_config(path)
+    first, second = _cut(cfg, "first"), _cut(cfg, "second")
+    for out in (first, second):
+        convert_movie(cfg, out.name, "h264", 18)
+    manifest = pd.read_parquet(first / MANIFEST_FILE)
+    manifest.drop(columns=["mean_conf"]).to_parquet(first / MANIFEST_FILE, index=False)
+    header = json.loads((second / HEADER_FILE).read_text(encoding="utf-8"))
+    del header["movie"]["n_frames"]
+    (second / HEADER_FILE).write_text(json.dumps(header), encoding="utf-8")
+    manifest = pd.read_parquet(second / MANIFEST_FILE)
+    manifest.loc[0, "f_end"] = 10_000
+    manifest.to_parquet(second / MANIFEST_FILE, index=False)
+
+    assert main(["--config", str(path), "--to", "raw"]) == 1
+    said = capsys.readouterr()
+    assert "first: clips.parquet has no mean_conf column" in said.err, said.err
+    assert "second: the clips need 10000 frames" in said.err, said.err
+    assert "0 of 2 movies stored as raw" in said.out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to remove an open file")
+def test_a_raw_cache_held_open_is_not_reported_as_freed(tmp_path: Path, capsys) -> None:
+    from trackanno.annotate.clipstorage import convert_movie, main
+
+    path = _project(tmp_path / "p")
+    cfg = load_config(path)
+    out = _cut(cfg, "first")
+    before = _files(out)
+    store = ClipStore(cfg.paths.work_dir)
+    held = store.clip(0)  # the annotation window maps clips.dat
+    try:
+        with pytest.raises(OSError, match="open in another program"):
+            convert_movie(cfg, "first", "h264", 18)
+        assert main(["--config", str(path), "--to", "h264"]) == 1
+        assert "close it and run again" in capsys.readouterr().err
+    finally:
+        del held
+        store.close()
+    assert _files(out) == before, "nothing changed, no .part left"
+    assert convert_movie(cfg, "first", "h264", 18)["bytes_after"] < len(before[CACHE_FILE])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to remove an open file")
+def test_a_commit_that_cannot_drop_a_file_changes_nothing(tmp_path: Path) -> None:
+    from trackanno.annotate.clips import StagedWrite
+
+    held = tmp_path / CACHE_FILE
+    held.write_bytes(b"raw")
+    (tmp_path / HEADER_FILE).write_text("{}", encoding="utf-8")
+    mapped = np.memmap(held, dtype=np.uint8, mode="r")
+    staged = StagedWrite(tmp_path)
+    staged.path(HEADER_FILE).write_text('{"new": 1}', encoding="utf-8")
+    staged.drop(CACHE_FILE)
+    try:
+        with pytest.raises(OSError, match="open in another program"):
+            staged.commit()
+    finally:
+        del mapped
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([CACHE_FILE, HEADER_FILE])
+    assert (tmp_path / HEADER_FILE).read_text(encoding="utf-8") == "{}"
+
+
+def test_a_raw_cache_left_beside_the_video_is_counted_and_removed(tmp_path: Path) -> None:
+    from trackanno.annotate.clips import cache_bytes
+    from trackanno.annotate.clipstorage import convert_movie
+
+    cfg = load_config(_project(tmp_path / "p"))
+    out = _cut(cfg, "first")
+    raw = (out / CACHE_FILE).read_bytes()
+    convert_movie(cfg, "first", "h264", 18)
+    video = (out / VIDEO_FILE).stat().st_size
+    (out / CACHE_FILE).write_bytes(raw)  # a removal that failed after the switch
+    assert cache_bytes(out) == video + len(raw)
+    done = convert_movie(cfg, "first", "h264", 18)
+    assert done["skipped"] == "already"
+    assert (done["bytes_before"], done["bytes_after"]) == (video + len(raw), video)
+    assert not (out / CACHE_FILE).exists()
+
+
+def test_a_clip_that_will_not_decode_is_blanked_not_labelled(app, root, tmp_path,
+                                                            monkeypatch) -> None:
+    from fixtures import make_project
+
+    from trackanno.annotate.store import AnnotationStore
+    from trackanno.gui.app import AnnotationWidget
+
+    cfg = load_config(make_project(root))
+    monkeypatch.setattr(cfg.paths, "csv", tmp_path / "annotations.csv")
+    store = ClipStore(cfg.paths.work_dir)
+    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    said: list[str] = []
+    window.status_message.connect(lambda text, _timeout: said.append(text))
+    try:
+        bad = window.order[window.position + 1]
+        read = store.clip
+
+        def clip(index: int) -> np.ndarray:
+            if index == bad:
+                raise RuntimeError("ffmpeg failed: corrupt stream")
+            return read(index)
+
+        monkeypatch.setattr(store, "clip", clip)
+        window.next_clip()
+        app.processEvents()
+        assert window._clip is None, "the previous clip's pixels are gone"
+        assert any("could not be read" in m and "corrupt stream" in m for m in said), said
+
+        group = cfg.categories[0]
+        window.categories.toggle(group.name, group.options[0].name)
+        app.processEvents()
+        assert not window.annotations.is_done(window._clip_ids[bad]), "no label without pixels"
+        assert window._clip is not None, "the next clip loads"
+    finally:
+        window.shutdown()
+        window.close()
+        store.close()
 
 
 def test_the_command_converts_every_prepared_movie(tmp_path: Path, capsys) -> None:

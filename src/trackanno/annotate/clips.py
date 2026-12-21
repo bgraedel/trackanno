@@ -8,6 +8,7 @@ A movie's pixels are raw (``clips.dat``) or, where ``clip_storage.json`` says so
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import warnings
 from collections import OrderedDict
@@ -32,7 +33,8 @@ __all__ = [
     "ClipSpec", "clip_id_for", "plan_clips", "border_flags", "drop_border_rows",
     "too_much_border", "choose_crop_size", "finalise_geometry",
     "build_box_table", "write_clip_cache", "cache_normalizer", "ClipStore", "StagedWrite",
-    "cut_pixels", "read_storage", "cache_bytes", "encode_cache", "drop_video", "RAW", "H264",
+    "cut_pixels", "read_storage", "cache_bytes", "encode_cache", "drop_video", "in_use", "RAW",
+    "H264",
 ]
 
 # How a movie's clip pixels are stored: raw unless STORAGE_FILE says h264.
@@ -542,10 +544,29 @@ def read_storage(movie_dir: Path) -> dict:
 
 
 def cache_bytes(movie_dir: Path) -> int:
-    """Bytes the movie's clip pixels take on disk."""
-    h264 = read_storage(movie_dir).get("storage") == H264
-    path = Path(movie_dir) / (VIDEO_FILE if h264 else CACHE_FILE)
-    return path.stat().st_size if path.exists() else 0
+    """Bytes the movie's clip pixels take on disk, a clips.dat left beside the video included."""
+    names = [CACHE_FILE]
+    if read_storage(movie_dir).get("storage") == H264:
+        names.append(VIDEO_FILE)
+    paths = [Path(movie_dir) / name for name in names]
+    return sum(p.stat().st_size for p in paths if p.exists())
+
+
+def in_use(path: Path) -> bool:
+    """Whether another program holds ``path`` so it cannot be removed (Windows only)."""
+    if sys.platform != "win32":
+        return False
+    probe = path.with_name(path.name + ".probe")
+    if probe.exists() and not path.exists():
+        probe.replace(path)  # a probe interrupted between its two renames
+    if not path.exists():
+        return False
+    try:
+        path.replace(probe)
+    except PermissionError:
+        return True
+    probe.replace(path)
+    return False
 
 
 class StagedWrite:
@@ -577,8 +598,14 @@ class StagedWrite:
     _LAST = (MANIFEST_FILE, HEADER_FILE)
 
     def commit(self) -> None:
+        """Rename the staged files in; raises OSError, changing nothing, if a drop is in use."""
         staged = [n for n in self._names if (self.out_dir / (n + self.SUFFIX)).exists()]
         drops = [n for n in self._drops if n not in staged]
+        held = [n for n in drops if in_use(self.out_dir / n)]
+        if held:
+            self.discard()
+            raise OSError(f"{self.out_dir.name}: {', '.join(held)} is open in another program, "
+                          "such as the annotation window; close it and run again")
         new_header = HEADER_FILE in staged
         if new_header:
             (self.out_dir / HEADER_FILE).unlink(missing_ok=True)

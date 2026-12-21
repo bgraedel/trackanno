@@ -7,10 +7,12 @@ keyframe, so a file of streams back to back can be read one clip at a time from 
 
 from __future__ import annotations
 
+import itertools
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +27,8 @@ PRESET = "faster"
 TIMEOUT_S = 120
 # Parallel encoders, one x264 thread each.
 WORKERS = max(1, min(8, (os.cpu_count() or 2) - 1))
+# Clips read and encoded ahead of the one being written.
+AHEAD = 2 * WORKERS
 
 
 def _ffmpeg() -> str:
@@ -84,13 +88,17 @@ def encode_file(read: Callable[[int], np.ndarray], n_clips: int, crf: int, video
     Returns the bytes written.
     """
     bounds = np.zeros(n_clips + 1, dtype=np.int64)
+    pending: deque[Future] = deque()
     pool = ThreadPoolExecutor(WORKERS)
     try:
-        streams = pool.map(lambda row: encode(read(row), crf), range(n_clips))
+        ahead = iter(range(n_clips))
         rows = progress(range(n_clips)) if progress else range(n_clips)
         with open(video, "wb") as fh:
             for row in rows:
-                data = next(streams)
+                # At most AHEAD clips in memory, however slow the disk written to.
+                for nxt in itertools.islice(ahead, AHEAD - len(pending)):
+                    pending.append(pool.submit(lambda r: encode(read(r), crf), nxt))
+                data = pending.popleft().result()
                 fh.write(data)
                 bounds[row + 1] = bounds[row] + len(data)
     finally:
