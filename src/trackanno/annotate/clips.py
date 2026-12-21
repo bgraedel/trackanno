@@ -8,10 +8,12 @@ A movie's pixels are raw (``clips.dat``) or, where ``clip_storage.json`` says so
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import warnings
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
@@ -33,17 +35,24 @@ __all__ = [
     "ClipSpec", "clip_id_for", "plan_clips", "border_flags", "drop_border_rows",
     "too_much_border", "choose_crop_size", "finalise_geometry",
     "build_box_table", "write_clip_cache", "cache_normalizer", "ClipStore", "StagedWrite",
-    "cut_pixels", "read_storage", "cache_bytes", "encode_cache", "drop_video", "in_use", "RAW",
-    "H264",
+    "cut_pixels", "stage_cut", "stage_encode", "read_storage", "cache_bytes", "RAW", "H264",
+    "PIXEL_FILES", "STORAGE_KNOBS",
 ]
 
 # How a movie's clip pixels are stored: raw unless STORAGE_FILE says h264.
 RAW, H264 = "raw", "h264"
+# Clips settings that change only how pixels are stored, not what they are.
+STORAGE_KNOBS = ("storage", "crf")
 
 CACHE_FILE = "clips.dat"
 VIDEO_FILE = "clips.h264"
+# Each clip's [start, stop) bytes in VIDEO_FILE, by row.
 OFFSETS_FILE = "clip_offsets.npy"
 STORAGE_FILE = "clip_storage.json"
+# The files holding a movie's pixels under each storage, the h264 marker first.
+PIXEL_FILES = {RAW: (CACHE_FILE,), H264: (STORAGE_FILE, VIDEO_FILE, OFFSETS_FILE)}
+# Clips in progress at once, in bytes, above which an h264 cut stages raw pixels on disk.
+STREAM_LIMIT = 2 * 1024 ** 3
 MANIFEST_FILE = "clips.parquet"
 BOXES_FILE = "clip_boxes.parquet"
 ORIGINS_FILE = "clip_origins.npy"
@@ -411,16 +420,14 @@ def write_clip_cache(
     cfg: Config,
     progress=None,
     staged: "StagedWrite | None" = None,
-    encode_progress=None,
-) -> None:
+) -> int:
     """Cut every clip's pixels in one sequential pass, reading each frame once.
 
-    ``normalizer`` is one mapping for the whole movie (see ``cache_normalizer``). Under
-    ``clips.storage: h264`` the cut is then encoded and only the video is kept.
+    ``normalizer`` is one mapping for the whole movie (see ``cache_normalizer``). Pixels are
+    stored as ``clips.storage`` says. Returns the bytes they take.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     n_clips, length = len(specs), cfg.clips.frames
-    storage = getattr(cfg.clips, "storage", RAW) if n_clips else RAW
 
     header = {
         "n_clips": n_clips,
@@ -437,46 +444,57 @@ def write_clip_cache(
     owned = staged is None
     staged = staged or StagedWrite(out_dir)
     staged.path(HEADER_FILE).write_text(json.dumps(header, indent=2), encoding="utf-8")
-    if storage == RAW:
-        drop_video(staged)
 
     if n_clips == 0:
         staged.path(CACHE_FILE).write_bytes(b"")
+        for name in PIXEL_FILES[H264]:
+            staged.drop(name)
         if owned:
             staged.commit()
-        return
+        return 0
 
     try:
         # A file object stops np.save appending ".npy" to the staged name.
         with open(staged.path(ORIGINS_FILE), "wb") as fh:
             np.save(fh, origins)
-        cut_pixels(movie, specs, origins, size, staged.path(CACHE_FILE), normalizer, length,
-                   progress)
-        if storage == H264:
-            encode_cache(staged.path(CACHE_FILE), (n_clips, length, size),
-                         int(cfg.clips.crf), staged, encode_progress)
-            staged.path(CACHE_FILE).unlink()
+        written = stage_cut(movie, specs, origins, size, normalizer, length, staged,
+                            cfg.clips.storage, cfg.clips.crf, progress)
     except BaseException:
         staged.discard()
         raise
 
     if owned:
         staged.commit()
+    return written
 
 
-def cut_pixels(movie, specs: list[ClipSpec], origins: np.ndarray, size: int, path: Path,
-               normalizer, length: int, progress=None) -> None:
-    """Write every clip's raw pixels to ``path``, ``(n_clips, length, size, size)`` uint8."""
+def stage_cut(movie, specs: list[ClipSpec], origins: np.ndarray, size: int, normalizer,
+              length: int, staged: "StagedWrite", storage: str, crf: int,
+              progress=None) -> int:
+    """Cut every clip from ``movie`` into ``staged`` as ``storage``; returns the bytes staged.
+
+    h264 encodes each clip as soon as its last frame is cut, so no raw pixels reach the disk;
+    only when more than STREAM_LIMIT of clips are in progress at once is a raw cut staged first.
+    """
+    shape = (len(specs), length, size)
+    if storage == H264 and _peak_bytes(specs, length, size) <= STREAM_LIMIT:
+        return _stage_video(staged, shape, crf, lambda writer: _cut_into(
+            writer, movie, specs, origins, size, normalizer, length, progress))
+    raw = staged.path(CACHE_FILE)
+    cut_pixels(movie, specs, origins, size, raw, normalizer, length, progress)
+    if storage == H264:
+        written = stage_encode(raw, shape, crf, staged)
+        raw.unlink()
+        return written
+    for name in PIXEL_FILES[H264]:
+        staged.drop(name)
+    return len(specs) * length * size * size
+
+
+def _crops(movie, specs: list[ClipSpec], origins: np.ndarray, size: int, normalizer,
+           progress=None):
+    """``(row, t, crop)`` for every clip frame, in movie frame order, reading each frame once."""
     import cv2
-
-    try:
-        cache = np.memmap(path, dtype=np.uint8, mode="w+",
-                          shape=(len(specs), length, size, size))
-    except OSError as exc:
-        raise OSError(
-            f"could not write the clip cache in {path.parent} ({exc}); close any other "
-            "program that has it open and run again"
-        ) from exc
 
     # frame -> [(row, spec), ...]
     needed: dict[int, list[tuple[int, ClipSpec]]] = {}
@@ -487,40 +505,95 @@ def cut_pixels(movie, specs: list[ClipSpec], origins: np.ndarray, size: int, pat
     height, width = movie.height, movie.width
     # The next frames are read while this one is cropped.
     frames = ReadAhead(sorted(needed), lambda f: normalizer.to_u8(movie.frame(f), f))
-    iterator = progress(frames) if progress else frames
+    for frame_idx, u8 in progress(frames) if progress else frames:
+        for row, s in needed[frame_idx]:
+            t = frame_idx - s.f_start
+            crop = _crop(
+                u8, int(origins[row, t, 0]), int(origins[row, t, 1]),
+                s.crop_w, s.crop_h, height, width,
+            )
+            if crop.shape[0] != size or crop.shape[1] != size:
+                interp = cv2.INTER_AREA if crop.shape[0] > size else cv2.INTER_LINEAR
+                crop = cv2.resize(crop, (size, size), interpolation=interp)
+            yield row, t, crop
 
+
+def cut_pixels(movie, specs: list[ClipSpec], origins: np.ndarray, size: int, path: Path,
+               normalizer, length: int, progress=None) -> None:
+    """Write every clip's raw pixels to ``path``, ``(n_clips, length, size, size)`` uint8."""
     try:
-        for frame_idx, u8 in iterator:
-            for row, s in needed[frame_idx]:
-                t = frame_idx - s.f_start
-                crop = _crop(
-                    u8, int(origins[row, t, 0]), int(origins[row, t, 1]),
-                    s.crop_w, s.crop_h, height, width,
-                )
-                if crop.shape[0] != size or crop.shape[1] != size:
-                    interp = cv2.INTER_AREA if crop.shape[0] > size else cv2.INTER_LINEAR
-                    crop = cv2.resize(crop, (size, size), interpolation=interp)
-                cache[row, t] = crop
+        cache = np.memmap(path, dtype=np.uint8, mode="w+",
+                          shape=(len(specs), length, size, size))
+    except OSError as exc:
+        raise OSError(
+            f"could not write the clip cache in {path.parent} ({exc}); close any other "
+            "program that has it open and run again"
+        ) from exc
+    try:
+        for row, t, crop in _crops(movie, specs, origins, size, normalizer, progress):
+            cache[row, t] = crop
         cache.flush()
     finally:
         # Release the memmap; Windows cannot unlink or rename a mapped file.
         del cache
 
 
-def encode_cache(raw: Path, shape: tuple[int, int, int], crf: int, staged: "StagedWrite",
-                 progress=None) -> int:
-    """Stage the raw cache at ``raw``, ``(n_clips, frames, size)``, as H.264; returns its bytes.
+def _peak_bytes(specs: list[ClipSpec], length: int, size: int) -> int:
+    """Memory a streamed cut holds at most: the clips in progress at one frame, plus those
+    waiting for the encoders."""
+    delta = np.zeros(max(s.f_end for s in specs) + 1, dtype=np.int64)
+    np.add.at(delta, [s.f_start for s in specs], 1)
+    np.add.at(delta, [s.f_end for s in specs], -1)
+    return (int(np.cumsum(delta).max()) + clipcodec.AHEAD) * length * size * size
 
-    Stages the video, its offsets and STORAGE_FILE; ``clips.dat`` is removed at commit.
+
+def _cut_into(writer: clipcodec.VideoWriter, movie, specs: list[ClipSpec], origins: np.ndarray,
+              size: int, normalizer, length: int, progress=None) -> None:
+    """Hand each clip to ``writer`` once its last frame is cut; only clips in progress are held."""
+    started: dict[int, np.ndarray] = {}
+    for row, t, crop in _crops(movie, specs, origins, size, normalizer, progress):
+        clip = started.get(row)
+        if clip is None:
+            # Zeros past a short window's end, as in clips.dat.
+            clip = started[row] = np.zeros((length, size, size), dtype=np.uint8)
+        clip[t] = crop
+        if t == specs[row].f_end - specs[row].f_start - 1:
+            done = started.pop(row)
+            writer.add(row, lambda c=done: c)
+
+
+def stage_encode(raw: Path, shape: tuple[int, int, int], crf: int, staged: "StagedWrite",
+                 progress=None) -> int:
+    """Stage the raw cache at ``raw``, ``(n_clips, frames, size)``, as h264; returns its bytes.
+
+    ``clips.dat`` is dropped at commit.
     """
     n, frames, size = (int(v) for v in shape)
     cache = np.memmap(raw, dtype=np.uint8, mode="r", shape=(n, frames, size, size))
+
+    def feed(writer: clipcodec.VideoWriter) -> None:
+        for row in progress(range(n)) if progress else range(n):
+            # Read on the encoder thread, straight from the memmap.
+            writer.add(row, lambda r=row: cache[r])
+
     try:
-        written = clipcodec.encode_file(
-            lambda row: np.array(cache[row]), n, crf,
-            staged.path(VIDEO_FILE), staged.path(OFFSETS_FILE), progress)
+        return _stage_video(staged, (n, frames, size), crf, feed)
     finally:
         del cache
+
+
+def _stage_video(staged: "StagedWrite", shape: tuple[int, int, int], crf: int, feed) -> int:
+    """Stage the clips ``feed(writer)`` adds as clips.h264, its offsets and STORAGE_FILE."""
+    n, frames, size = (int(v) for v in shape)
+    writer = clipcodec.VideoWriter(staged.path(VIDEO_FILE), n, crf)
+    try:
+        feed(writer)
+        written = writer.finish()
+    except BaseException:
+        writer.close()
+        raise
+    with open(staged.path(OFFSETS_FILE), "wb") as fh:
+        np.save(fh, writer.ranges)
     marker = {"storage": H264, "encoder": "libx264", "preset": clipcodec.PRESET,
               "crf": int(crf), "n_clips": n, "frames": frames, "size": size}
     # Staged after the video, so it lands last and switches the movie over.
@@ -529,40 +602,39 @@ def encode_cache(raw: Path, shape: tuple[int, int, int], crf: int, staged: "Stag
     return written
 
 
-def drop_video(staged: "StagedWrite") -> None:
-    """Have ``staged`` remove an h264 cache at commit, its marker first."""
-    for name in (STORAGE_FILE, VIDEO_FILE, OFFSETS_FILE):
-        staged.drop(name)
-
-
 def read_storage(movie_dir: Path) -> dict:
     """The movie's STORAGE_FILE, or ``{"storage": "raw"}`` without one."""
-    path = Path(movie_dir) / STORAGE_FILE
-    if not path.exists():
+    try:
+        return json.loads((Path(movie_dir) / STORAGE_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {"storage": RAW}
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def cache_bytes(movie_dir: Path) -> int:
-    """Bytes the movie's clip pixels take on disk, a clips.dat left beside the video included."""
-    names = [CACHE_FILE]
-    if read_storage(movie_dir).get("storage") == H264:
-        names.append(VIDEO_FILE)
-    paths = [Path(movie_dir) / name for name in names]
-    return sum(p.stat().st_size for p in paths if p.exists())
+def cache_bytes(movie_dir: Path, marker: dict | None = None) -> int:
+    """Bytes the movie's clip pixels take on disk, a clips.dat left beside the video included.
+
+    ``marker`` is the movie's STORAGE_FILE when the caller has read it.
+    """
+    marker = read_storage(movie_dir) if marker is None else marker
+    names = (CACHE_FILE, VIDEO_FILE) if marker.get("storage") == H264 else (CACHE_FILE,)
+    total = 0
+    for name in names:
+        try:
+            total += (Path(movie_dir) / name).stat().st_size
+        except FileNotFoundError:
+            pass
+    return total
 
 
-def in_use(path: Path) -> bool:
-    """Whether another program holds ``path`` so it cannot be removed (Windows only)."""
+def _in_use(path: Path) -> bool:
+    """Whether another program holds ``path`` open so it cannot be removed (Windows only)."""
     if sys.platform != "win32":
         return False
-    probe = path.with_name(path.name + ".probe")
-    if probe.exists() and not path.exists():
-        probe.replace(path)  # a probe interrupted between its two renames
-    if not path.exists():
-        return False
+    probe = path.with_name(path.name + StagedWrite.PROBE)
     try:
         path.replace(probe)
+    except FileNotFoundError:
+        return False
     except PermissionError:
         return True
     probe.replace(path)
@@ -573,14 +645,23 @@ class StagedWrite:
     """Write files beside their real names, then rename them in, header last."""
 
     SUFFIX = ".part"
+    PROBE = ".probe"
 
     def __init__(self, out_dir: Path):
         self.out_dir = Path(out_dir)
         self._names: list[str] = []
         self._drops: list[str] = []
-        # Remove leftovers from a crashed run.
-        for leftover in self.out_dir.glob(f"*{self.SUFFIX}"):
-            leftover.unlink(missing_ok=True)
+        try:
+            names = os.listdir(self.out_dir)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if name.endswith(self.SUFFIX):
+                # Left by a crashed run.
+                (self.out_dir / name).unlink(missing_ok=True)
+            elif name.endswith(self.PROBE) and name[: -len(self.PROBE)] not in names:
+                # A probe interrupted between its two renames.
+                (self.out_dir / name).replace(self.out_dir / name[: -len(self.PROBE)])
 
     def path(self, name: str) -> Path:
         if name not in self._names:
@@ -595,26 +676,36 @@ class StagedWrite:
         if name not in self._drops:
             self._drops.append(name)
 
+    def check_drops(self) -> None:
+        """Raise OSError if a file to drop is held open by another program."""
+        present = set(os.listdir(self.out_dir))
+        self._check_held([n for n in self._drops if n in present])
+
+    def _check_held(self, names: list[str]) -> None:
+        held = [n for n in names if _in_use(self.out_dir / n)]
+        if held:
+            raise OSError(f"{', '.join(held)} is open in another program, such as the "
+                          "annotation window; close it and run again")
+
     _LAST = (MANIFEST_FILE, HEADER_FILE)
 
     def commit(self) -> None:
-        """Rename the staged files in; raises OSError, changing nothing, if a drop is in use."""
-        staged = [n for n in self._names if (self.out_dir / (n + self.SUFFIX)).exists()]
-        drops = [n for n in self._drops if n not in staged]
-        held = [n for n in drops if in_use(self.out_dir / n)]
-        if held:
+        """Rename the staged files in; raises OSError, changing nothing, if a drop is held."""
+        present = set(os.listdir(self.out_dir))
+        staged = [n for n in self._names if n + self.SUFFIX in present]
+        drops = [n for n in self._drops if n in present and n not in staged]
+        try:
+            self._check_held(drops)
+        except OSError:
             self.discard()
-            raise OSError(f"{self.out_dir.name}: {', '.join(held)} is open in another program, "
-                          "such as the annotation window; close it and run again")
+            raise
         new_header = HEADER_FILE in staged
         if new_header:
             (self.out_dir / HEADER_FILE).unlink(missing_ok=True)
             self._remove(drops)
-        last = [n for n in self._LAST if n in self._names]
-        for name in [n for n in self._names if n not in last] + last:
-            part = self.out_dir / (name + self.SUFFIX)
-            if part.exists():
-                part.replace(self.out_dir / name)
+        last = [n for n in self._LAST if n in staged]
+        for name in [n for n in staged if n not in last] + last:
+            (self.out_dir / (name + self.SUFFIX)).replace(self.out_dir / name)
         if not new_header:
             self._remove(drops)
         self._names.clear()
@@ -668,6 +759,9 @@ class ClipStore:
             )
 
         manifests, boxes, self._headers = [], [], {}
+        # Read while checking each movie: raw or h264, and an h264 movie's byte ranges.
+        self._storage: dict[str, str] = {}
+        self._offsets: dict[str, np.ndarray] = {}
         self.incomplete: dict[str, str] = {}
         for movie_dir in sorted(p for p in self.work_dir.iterdir() if p.is_dir()):
             man_path = movie_dir / MANIFEST_FILE
@@ -676,7 +770,7 @@ class ClipStore:
             man = pd.read_parquet(man_path)
             if man.empty:
                 continue
-            reason = self._inconsistent(movie_dir, man)
+            reason, found = self._check(movie_dir, man)
             if reason:
                 # A mismatched manifest would pair rows with the wrong pixels.
                 self.incomplete[movie_dir.name] = reason
@@ -686,9 +780,10 @@ class ClipStore:
                 )
                 continue
             manifests.append(man)
-            self._headers[movie_dir.name] = json.loads(
-                (movie_dir / HEADER_FILE).read_text(encoding="utf-8")
-            )
+            self._headers[movie_dir.name] = found["header"]
+            self._storage[movie_dir.name] = found["storage"]
+            if found.get("ranges") is not None:
+                self._offsets[movie_dir.name] = found["ranges"]
             box_path = movie_dir / BOXES_FILE
             if box_path.exists():
                 bx = pd.read_parquet(box_path)
@@ -714,26 +809,38 @@ class ClipStore:
         self._closed = False
         self._mm: dict[str, np.memmap] = {}
         self._origins: dict[str, np.ndarray | None] = {}
-        self._storage: dict[str, str] = {}
-        self._offsets: dict[str, np.ndarray] = {}
         # Decoded h264 clips, most recent last; prefetch fills it ahead of the annotator.
         self._decoded: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
+        # Clips being decoded, so a second caller waits for the first.
+        self._decoding: dict[tuple[str, int], Future] = {}
+        # One open clips.h264 per movie, with a lock for its seek and read.
+        self._videos: dict[str, tuple] = {}
         self._lock = threading.Lock()
         self._id_to_index = {cid: i for i, cid in enumerate(self.manifest["clip_id"])}
 
-    # Decoded clips kept; above ui.prefetch plus the clip behind.
-    DECODED_CLIPS = 16
+    # Decoded clips kept: the prefetched ones ahead and as many behind.
+    DECODED_CLIPS = 2 * FIXED_SETTINGS["ui.prefetch"]
 
     @staticmethod
-    def _inconsistent(movie_dir: Path, manifest: pd.DataFrame) -> str:
-        """Why manifest, header and cache size disagree, or "" if they match."""
-        header_path = movie_dir / HEADER_FILE
-        if not header_path.exists():
-            return "cache.json is missing"
-        try:
-            header = json.loads(header_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return f"cache.json is unreadable ({exc})"
+    def _inconsistent(movie_dir: Path, manifest: pd.DataFrame, header: dict | None = None,
+                      marker: dict | None = None) -> str:
+        """Why manifest, header and pixels disagree, or "" if they match.
+
+        ``header`` and ``marker`` are cache.json and STORAGE_FILE when the caller has read them.
+        """
+        return ClipStore._check(movie_dir, manifest, header, marker)[0]
+
+    @staticmethod
+    def _check(movie_dir: Path, manifest: pd.DataFrame, header: dict | None = None,
+               marker: dict | None = None) -> tuple[str, dict]:
+        """``_inconsistent``'s reason, and the header, storage and byte ranges it read."""
+        if header is None:
+            try:
+                header = json.loads((movie_dir / HEADER_FILE).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return "cache.json is missing", {}
+            except (OSError, ValueError) as exc:
+                return f"cache.json is unreadable ({exc})", {}
 
         n_clips, frames = int(header.get("n_clips", -1)), int(header.get("frames", 0))
         size = int(header.get("size", 0))
@@ -741,48 +848,54 @@ class ClipStore:
             return (
                 f"clips.parquet lists {len(manifest)} clips but cache.json says "
                 f"{n_clips}; the cache was rebuilt but the manifest was not"
-            )
+            ), {}
+
+        if marker is None:
+            try:
+                marker = read_storage(movie_dir)
+            except (OSError, ValueError) as exc:
+                return f"{STORAGE_FILE} is unreadable ({exc})", {}
+        found = {"header": header, "storage": marker.get("storage")}
+        if found["storage"] == H264:
+            if [marker.get(k) for k in ("n_clips", "frames", "size")] != [n_clips, frames, size]:
+                return f"{STORAGE_FILE} does not describe the clips cache.json lists", found
+            reason, found["ranges"] = ClipStore._video_inconsistent(movie_dir, n_clips)
+            return reason, found
+        if found["storage"] != RAW:
+            return (f"{STORAGE_FILE} stores clips as {found['storage']!r}, which this "
+                    "trackanno cannot read"), found
 
         try:
-            marker = read_storage(movie_dir)
-        except (OSError, ValueError) as exc:
-            return f"{STORAGE_FILE} is unreadable ({exc})"
-        if marker.get("storage") == H264:
-            if [marker.get(k) for k in ("n_clips", "frames", "size")] != [n_clips, frames, size]:
-                return f"{STORAGE_FILE} does not describe the clips cache.json lists"
-            return ClipStore._video_inconsistent(movie_dir, n_clips)
-        if marker.get("storage") != RAW:
-            return (f"{STORAGE_FILE} stores clips as {marker.get('storage')!r}, which this "
-                    "trackanno cannot read")
-
-        cache_path = movie_dir / CACHE_FILE
-        if not cache_path.exists():
-            return "clips.dat is missing"
+            actual = (movie_dir / CACHE_FILE).stat().st_size
+        except FileNotFoundError:
+            return "clips.dat is missing", found
         expected = n_clips * frames * size * size
-        actual = cache_path.stat().st_size
         if actual != expected:
             return (
                 f"clips.dat is {actual} bytes but {n_clips} clips need exactly "
                 f"{expected}; it does not belong to this manifest"
-            )
-        return ""
+            ), found
+        return "", found
 
     @staticmethod
-    def _video_inconsistent(movie_dir: Path, n_clips: int) -> str:
-        """Why clips.h264 and its offsets do not hold ``n_clips`` clips, or ""."""
-        video, offsets = movie_dir / VIDEO_FILE, movie_dir / OFFSETS_FILE
-        if not video.exists():
-            return f"{VIDEO_FILE} is missing"
+    def _video_inconsistent(movie_dir: Path, n_clips: int) -> tuple[str, np.ndarray | None]:
+        """Why clips.h264 and its byte ranges do not hold ``n_clips`` clips, or "", and the
+        ranges."""
         try:
-            bounds = np.load(offsets)
+            ranges = np.load(movie_dir / OFFSETS_FILE)
         except (OSError, ValueError) as exc:
-            return f"{OFFSETS_FILE} is missing or unreadable ({exc})"
-        if bounds.shape != (n_clips + 1,) or bounds[0] != 0 or np.any(np.diff(bounds) <= 0):
-            return f"{OFFSETS_FILE} does not hold {n_clips} clips"
-        if int(bounds[-1]) != video.stat().st_size:
-            return (f"{VIDEO_FILE} is {video.stat().st_size} bytes but its offsets end at "
-                    f"{int(bounds[-1])}; it does not belong to this manifest")
-        return ""
+            return f"{OFFSETS_FILE} is missing or unreadable ({exc})", None
+        try:
+            video = (movie_dir / VIDEO_FILE).stat().st_size
+        except FileNotFoundError:
+            return f"{VIDEO_FILE} is missing", None
+        if ranges.shape != (n_clips, 2) or np.any(ranges[:, 1] <= ranges[:, 0]):
+            return f"{OFFSETS_FILE} does not hold {n_clips} clips", None
+        tiles = ranges[np.argsort(ranges[:, 0])]
+        if tiles[0, 0] != 0 or np.any(tiles[1:, 0] != tiles[:-1, 1]) or tiles[-1, 1] != video:
+            return (f"{VIDEO_FILE} is {video} bytes and its clips' byte ranges do not fill it; "
+                    "it does not belong to this manifest"), None
+        return "", ranges
 
     # -- basics ------------------------------------------------------------- #
     def __len__(self) -> int:
@@ -802,12 +915,8 @@ class ClipStore:
         return self._headers[movie_id]
 
     def storage(self, movie_id: str) -> str:
-        """``raw`` or ``h264``: how this movie's pixels are on disk."""
-        kind = self._storage.get(movie_id)
-        if kind is None:
-            kind = self._storage[movie_id] = str(
-                read_storage(self.work_dir / movie_id).get("storage", RAW))
-        return kind
+        """``raw`` or ``h264``: how this movie's pixels were on disk when the store opened."""
+        return self._storage[movie_id]
 
     # -- pixels -------------------------------------------------------------- #
     def _check_open(self) -> None:
@@ -833,22 +942,17 @@ class ClipStore:
         """(T, S, S) read-only uint8, whichever way the movie is stored."""
         m = self.meta(index)
         movie_id, row = str(m["movie_id"]), int(m["row"])
-        if self.storage(movie_id) == H264:
+        if self._storage[movie_id] == H264:
             return self._decode(movie_id, row)
         return np.asarray(self._memmap(movie_id)[row])
 
     def touch(self, index: int) -> None:
         """Prefetch a clip: warm the OS page cache, or decode it into memory."""
-        m = self.meta(index)
-        movie_id, row = str(m["movie_id"]), int(m["row"])
-        if self.storage(movie_id) == H264:
-            self._decode(movie_id, row)
-            return
-        arr = self._memmap(movie_id)[row]
+        arr = self.clip(index)
         _ = int(arr[0, 0, 0]) + int(arr[-1, -1, -1])
 
     def _decode(self, movie_id: str, row: int) -> np.ndarray:
-        """One h264 clip, from memory if decoded lately."""
+        """One h264 clip, decoded once however many threads ask, and kept while recent."""
         self._check_open()
         key = (movie_id, row)
         with self._lock:
@@ -856,22 +960,49 @@ class ClipStore:
             if hit is not None:
                 self._decoded.move_to_end(key)
                 return hit
-            bounds = self._offsets.get(movie_id)
-            if bounds is None:
-                bounds = self._offsets[movie_id] = np.load(
-                    self.work_dir / movie_id / OFFSETS_FILE)
-        start, stop = int(bounds[row]), int(bounds[row + 1])
-        with open(self.work_dir / movie_id / VIDEO_FILE, "rb") as fh:
-            fh.seek(start)
-            data = fh.read(stop - start)
-        h = self._headers[movie_id]
-        clip = clipcodec.decode(data, (h["frames"], h["size"], h["size"]))
+            pending = self._decoding.get(key)
+            if pending is not None:
+                waiting = True
+            else:
+                waiting, pending = False, Future()
+                self._decoding[key] = pending
+        if waiting:
+            return pending.result()
+        try:
+            start, stop = (int(v) for v in self._offsets[movie_id][row])
+            h = self._headers[movie_id]
+            clip = clipcodec.decode(self._read(movie_id, start, stop - start),
+                                    (h["frames"], h["size"], h["size"]))
+        except BaseException as exc:
+            with self._lock:
+                self._decoding.pop(key, None)
+            pending.set_exception(exc)
+            raise
         with self._lock:
+            self._decoding.pop(key, None)
             if not self._closed:
                 self._decoded[key] = clip
                 while len(self._decoded) > self.DECODED_CLIPS:
                     self._decoded.popitem(last=False)
+        pending.set_result(clip)
         return clip
+
+    def _read(self, movie_id: str, start: int, length: int) -> bytearray:
+        """``length`` bytes of the movie's clips.h264 from ``start``, through one open handle."""
+        with self._lock:
+            self._check_open()
+            video = self._videos.get(movie_id)
+            if video is None:
+                video = self._videos[movie_id] = (
+                    open(self.work_dir / movie_id / VIDEO_FILE, "rb"), threading.Lock())
+        fh, lock = video
+        data = bytearray(length)
+        with lock:
+            fh.seek(start)
+            got = fh.readinto(data)
+        if got != length:
+            raise ValueError(f"{VIDEO_FILE} is shorter than its byte ranges say")
+        return data
 
     def origins(self, index: int) -> np.ndarray | None:
         """(T, 2) crop corners in original pixels; cache pixel xy maps to ``origins[t] + xy / scale``."""
@@ -888,7 +1019,10 @@ class ClipStore:
         self._closed = True
         with self._lock:
             self._decoded.clear()
-            self._offsets.clear()
+            videos, self._videos = self._videos, {}
+        for fh, lock in videos.values():
+            with lock:
+                fh.close()
         for holder in (self._mm, self._origins):
             for key in list(holder):
                 array = holder.pop(key, None)

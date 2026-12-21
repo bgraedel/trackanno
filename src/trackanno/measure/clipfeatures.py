@@ -10,7 +10,7 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 
-from ..annotate.clips import MANIFEST_FILE, TRACKS_FILE
+from ..annotate.clips import MANIFEST_FILE, STORAGE_KNOBS, TRACKS_FILE
 from ..config import FIXED_SETTINGS, Config
 from ..video.movies import pixel_size_um
 from . import embeddings as emb
@@ -344,7 +344,7 @@ def feature_cache_key(cfg: Config) -> str:
         "feature_version": FEATURE_VERSION,
         "pca_max_rows": emb.PCA_MAX_ROWS,
         # Features come from the tracks, so how clip pixels are stored does not count.
-        "clips": {k: v for k, v in _plain(cfg.clips).items() if k not in ("storage", "crf")},
+        "clips": {k: v for k, v in _plain(cfg.clips).items() if k not in STORAGE_KNOBS},
         "spectral": [_plain(cfg.spectral), SPECTRAL_HOP],
         "fixed": {k: v for k, v in FIXED_SETTINGS.items() if k.startswith("clips.")},
         "pose": [bool(cfg.is_pose), int(cfg.n_keypoints), bool(cfg.centerline.enabled),

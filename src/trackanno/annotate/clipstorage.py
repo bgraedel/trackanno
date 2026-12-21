@@ -20,8 +20,8 @@ import pandas as pd
 from ..config import Config, ConfigError, load_config
 from ..progress import NullReporter, Reporter
 from .clips import (
-    CACHE_FILE, H264, HEADER_FILE, MANIFEST_FILE, ORIGINS_FILE, RAW, ClipSpec, ClipStore,
-    StagedWrite, cache_bytes, cut_pixels, drop_video, encode_cache, in_use, read_storage,
+    CACHE_FILE, H264, HEADER_FILE, MANIFEST_FILE, ORIGINS_FILE, PIXEL_FILES, RAW, ClipSpec,
+    ClipStore, StagedWrite, cache_bytes, read_storage, stage_cut, stage_encode,
 )
 
 __all__ = ["convert_movie", "prepared_movies", "main"]
@@ -42,66 +42,71 @@ def convert_movie(cfg: Config, movie_id: str, storage: str, crf: int,
 
     Error messages leave out the movie id; the caller adds it.
     """
-    if storage not in (RAW, H264):
-        raise ValueError(f"storage must be {RAW!r} or {H264!r}, got {storage!r}")
     reporter = reporter or NullReporter()
     out_dir = cfg.movie_dir(movie_id)
-    manifest = pd.read_parquet(out_dir / MANIFEST_FILE)
+    marker = read_storage(out_dir)
+    current = str(marker.get("storage", RAW))
+    before = cache_bytes(out_dir, marker)
+    freed = _remove_leftover(out_dir) if current == H264 else 0
+    result = {"movie_id": movie_id, "from": current, "to": storage, "crf": crf,
+              "bytes_before": before}
+    if storage == current and (storage == RAW or int(marker.get("crf", -1)) == int(crf)):
+        return {**result, "skipped": "already", "bytes_after": before - freed}
     header = json.loads((out_dir / HEADER_FILE).read_text(encoding="utf-8"))
     absent = [k for k in ("n_clips", "frames", "size") if k not in header]
     if absent:
         raise ValueError(f"cache.json has no {', '.join(absent)}; prepare it again with redo")
-    marker = read_storage(out_dir)
-    current = str(marker.get("storage", RAW))
-    result = {"movie_id": movie_id, "from": current, "to": storage, "crf": crf,
-              "bytes_before": cache_bytes(out_dir),
-              "recut_exact": _recuttable(out_dir, header)}
-    if current == H264:
-        _remove_leftover(out_dir)
-    if manifest.empty:
-        return {**result, "skipped": "no clips", "bytes_after": cache_bytes(out_dir)}
-    if storage == current and (storage == RAW or int(marker.get("crf", -1)) == int(crf)):
-        return {**result, "skipped": "already", "bytes_after": cache_bytes(out_dir)}
+    if int(header["n_clips"]) == 0:
+        return {**result, "skipped": "no clips", "bytes_after": before - freed}
+    manifest = pd.read_parquet(out_dir / MANIFEST_FILE)
     if int(header["n_clips"]) != len(manifest):
         raise ValueError("cache.json and clips.parquet disagree; prepare it again with redo")
+    recuttable = _recuttable(out_dir, header)
 
-    shape = (len(manifest), int(header["frames"]), int(header["size"]))
     staged = StagedWrite(out_dir)
     try:
-        if current == RAW and storage == H264:
-            reason = ClipStore._inconsistent(out_dir, manifest)
+        for name in PIXEL_FILES[current]:
+            staged.drop(name)
+        # Checked again at commit; this spares a cut that could not be committed.
+        staged.check_drops()
+        if current == RAW:
+            reason = ClipStore._inconsistent(out_dir, manifest, header, marker)
             if reason:
                 raise ValueError(f"{reason}; prepare it again with redo")
-            if in_use(out_dir / CACHE_FILE):
-                # Checked again at commit; this spares an encode that could not be committed.
-                raise OSError(f"{CACHE_FILE} is open in another program, such as the "
-                              "annotation window; close it and run again")
-            encode_cache(out_dir / CACHE_FILE, shape, crf, staged,
-                         lambda it: reporter.track(it, f"{movie_id}  compressing clips"))
+            shape = (len(manifest), int(header["frames"]), int(header["size"]))
+            written = stage_encode(out_dir / CACHE_FILE, shape, crf, staged,
+                                   lambda it: reporter.track(it, f"{movie_id}  compressing clips"))
         else:
-            raw = staged.path(CACHE_FILE)
-            _recut(cfg, movie_id, manifest, header, raw, reporter)
-            if storage == H264:
-                encode_cache(raw, shape, crf, staged,
-                             lambda it: reporter.track(it, f"{movie_id}  compressing clips"))
-                raw.unlink()
-            else:
-                drop_video(staged)
+            written = _recut(cfg, movie_id, out_dir, manifest, header, recuttable, staged,
+                             storage, crf,
+                             lambda it: reporter.track(it, f"{movie_id}  cutting clips"))
     except BaseException:
         staged.discard()
         raise
     staged.commit()
-    left = (storage == H264 and (out_dir / CACHE_FILE).exists())
-    return {**result, "bytes_after": cache_bytes(out_dir), "left_raw": left}
+    left = 0
+    if storage == H264:
+        try:
+            left = (out_dir / CACHE_FILE).stat().st_size
+        except FileNotFoundError:
+            pass
+    return {**result, "bytes_after": written + left, "left_raw": bool(left),
+            "recut_exact": recuttable}
 
 
-def _remove_leftover(out_dir: Path) -> None:
-    """Remove a clips.dat an earlier conversion could not, now the video stands for it."""
+def _remove_leftover(out_dir: Path) -> int:
+    """Remove a clips.dat an earlier conversion could not, now the video stands for it; returns
+    the bytes freed."""
+    path = out_dir / CACHE_FILE
     try:
-        (out_dir / CACHE_FILE).unlink(missing_ok=True)
+        size = path.stat().st_size
+        path.unlink()
+    except FileNotFoundError:
+        return 0
     except OSError as exc:
         raise OSError(f"the old {CACHE_FILE} is still open in another program, such as the "
                       f"annotation window ({exc}); close it and run again") from exc
+    return size
 
 
 def _recuttable(out_dir: Path, header: dict) -> bool:
@@ -130,14 +135,14 @@ def _other_source(recorded: dict, movie) -> str:
     return "; ".join(differ)
 
 
-def _recut(cfg: Config, movie_id: str, manifest: pd.DataFrame, header: dict, path: Path,
-           reporter: Reporter) -> None:
-    """Cut the raw pixels of ``manifest``'s clips again from the movie, as they were first cut."""
+def _recut(cfg: Config, movie_id: str, out_dir: Path, manifest: pd.DataFrame, header: dict,
+           recuttable: bool, staged: StagedWrite, storage: str, crf: int, progress) -> int:
+    """Cut ``manifest``'s clips again from the movie, as they were first cut, into ``staged``
+    as ``storage``; returns the bytes staged."""
     from ..video.movies import Normalizer, open_movie
 
-    out_dir = cfg.movie_dir(movie_id)
     anew = "cut it anew with `trackanno prepare --stage clips --force`"
-    if not _recuttable(out_dir, header):
+    if not recuttable:
         raise ValueError("this cache does not record its crops and intensity mapping, so it "
                          f"cannot be cut again as it was; {anew}")
     names = [f.name for f in fields(ClipSpec)]
@@ -168,8 +173,8 @@ def _recut(cfg: Config, movie_id: str, manifest: pd.DataFrame, header: dict, pat
         need = max(s.f_end for s in specs)
         if need > movie.n_frames:
             raise ValueError(f"the clips need {need} frames but the movie has {movie.n_frames}")
-        cut_pixels(movie, specs, origins, size, path, normalizer, frames,
-                   lambda it: reporter.track(it, f"{movie_id}  cutting clips"))
+        return stage_cut(movie, specs, origins, size, normalizer, frames, staged, storage, crf,
+                         progress)
     finally:
         movie.close()
 
@@ -246,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  ! {movie_id}: the old {CACHE_FILE} could not be removed and still takes "
                   "its space; close the annotation window and run again", file=sys.stderr)
             left += 1
-        if storage == H264 and not done["recut_exact"] and not done.get("skipped"):
+        if storage == H264 and not done.get("skipped") and not done["recut_exact"]:
             print(f"  ! {movie_id}: its cache.json records no intensity mapping, so the way "
                   "back to raw is `trackanno prepare --stage clips --force`, which cuts under "
                   "the current mapping")

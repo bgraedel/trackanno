@@ -90,9 +90,10 @@ the noise-free cell than the raw clip was; at 23 that fell to 89% and the error 
 the noise.
 
 The setting applies to movies cut from then on; a project can hold movies of both
-kinds. An h264 cut writes the raw cache first and encodes it, so it needs the raw
-size free while it runs. To convert movies already cut, close the annotation window
-and run
+kinds. An h264 cut encodes each clip once its last frame is cut, so no raw pixels
+reach the disk; it holds the clips in progress in memory (at most 0.8 GB per movie on a
+71 GB project of 50-frame, 256 px clips). Above 2 GB of them it writes the raw cut first. To convert
+movies already cut, close the annotation window and run
 
 ```bash
 trackanno clip-storage                   # to clips.storage at clips.crf
@@ -108,7 +109,7 @@ needs the movie and the raw cache comes back byte for byte. Clip ids, labels,
 instead.
 
 `clips.h264` holds each clip as a greyscale H.264 stream, back to back, each starting
-with a keyframe; `clip_offsets.npy` says where each starts. The encoder is the ffmpeg
+with a keyframe; `clip_offsets.npy` holds each clip's byte range. The encoder is the ffmpeg
 that `imageio-ffmpeg` installs, so there is nothing else to install.
 
 ## Crops

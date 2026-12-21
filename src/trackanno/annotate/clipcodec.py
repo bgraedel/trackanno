@@ -2,12 +2,11 @@
 
 A clip is one H.264 stream of greyscale (4:0:0) frames: uint8 values go in and come out without a
 colour conversion, at any width and height, and ``crf`` 0 is lossless. Each stream starts with a
-keyframe, so a file of streams back to back can be read one clip at a time from its offsets.
+keyframe, so a file of streams back to back can be read one clip at a time from its byte range.
 """
 
 from __future__ import annotations
 
-import itertools
 import os
 import subprocess
 import sys
@@ -18,16 +17,15 @@ from typing import Callable
 
 import numpy as np
 
-__all__ = ["CODEC", "PRESET", "encode", "decode", "encode_file"]
+__all__ = ["PRESET", "encode", "decode", "VideoWriter"]
 
-CODEC = "h264"
 # On camera noise, medium was within 5% of faster in size and error, at 1.7 times the time.
 PRESET = "faster"
 # Per clip; a stuck ffmpeg fails the clip rather than the window.
 TIMEOUT_S = 120
 # Parallel encoders, one x264 thread each.
 WORKERS = max(1, min(8, (os.cpu_count() or 2) - 1))
-# Clips read and encoded ahead of the one being written.
+# Clips handed to the encoders and not yet written.
 AHEAD = 2 * WORKERS
 
 
@@ -39,7 +37,7 @@ def _ffmpeg() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-def _run(args: list[str], data: bytes) -> bytes:
+def _run(args: list[str], data) -> bytes:
     extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     try:
         done = subprocess.run([_ffmpeg(), "-hide_banner", "-loglevel", "error", *args],
@@ -54,6 +52,7 @@ def _run(args: list[str], data: bytes) -> bytes:
 
 def encode(clip: np.ndarray, crf: int) -> bytes:
     """``(T, H, W)`` uint8 as one H.264 stream at x264 ``crf``."""
+    # No copy for a C-ordered uint8 array, a memmap row included.
     clip = np.ascontiguousarray(clip, dtype=np.uint8)
     if clip.ndim != 3 or 0 in clip.shape:
         raise ValueError(f"a clip is (frames, height, width), got {clip.shape}")
@@ -65,14 +64,15 @@ def encode(clip: np.ndarray, crf: int) -> bytes:
         # Drops the SEI x264 writes into every stream (its settings, about 600 bytes).
         "-bsf:v", "filter_units=remove_types=6",
         "-f", "h264", "-",
-    ], clip.tobytes())
+    ], memoryview(clip).cast("B"))
 
 
-def decode(data: bytes, shape: tuple[int, int, int]) -> np.ndarray:
-    """One stream as a read-only ``(T, H, W)`` uint8 array; raises unless it holds ``T`` frames."""
+def decode(data, shape: tuple[int, int, int]) -> np.ndarray:
+    """One stream (bytes-like) as a read-only ``(T, H, W)`` uint8 array; raises unless it holds
+    ``T`` frames."""
     frames, height, width = (int(v) for v in shape)
     out = _run(["-threads", "1", "-f", "h264", "-i", "-", "-an", "-fps_mode", "passthrough",
-                "-f", "rawvideo", "-pix_fmt", "gray", "-"], bytes(data))
+                "-f", "rawvideo", "-pix_fmt", "gray", "-"], data)
     per_frame = height * width
     if len(out) != frames * per_frame:
         raise ValueError(f"the stream decodes to {len(out) / per_frame:g} frames of "
@@ -80,29 +80,45 @@ def decode(data: bytes, shape: tuple[int, int, int]) -> np.ndarray:
     return np.frombuffer(out, dtype=np.uint8).reshape(frames, height, width)
 
 
-def encode_file(read: Callable[[int], np.ndarray], n_clips: int, crf: int, video: Path,
-                offsets: Path, progress=None) -> int:
-    """Encode clips ``read(0..n_clips-1)`` into ``video`` and their byte offsets into ``offsets``.
+class VideoWriter:
+    """Encode clips on WORKERS threads and append them to ``video`` in the order added.
 
-    ``offsets`` holds ``n_clips + 1`` int64 values; clip ``i`` is ``video[off[i]:off[i + 1]]``.
-    Returns the bytes written.
+    At most AHEAD clips wait for the writer, however slow the disk. ``ranges`` holds each
+    clip's ``[start, stop)`` bytes in the file, by the row it was added under.
     """
-    bounds = np.zeros(n_clips + 1, dtype=np.int64)
-    pending: deque[Future] = deque()
-    pool = ThreadPoolExecutor(WORKERS)
-    try:
-        ahead = iter(range(n_clips))
-        rows = progress(range(n_clips)) if progress else range(n_clips)
-        with open(video, "wb") as fh:
-            for row in rows:
-                # At most AHEAD clips in memory, however slow the disk written to.
-                for nxt in itertools.islice(ahead, AHEAD - len(pending)):
-                    pending.append(pool.submit(lambda r: encode(read(r), crf), nxt))
-                data = pending.popleft().result()
-                fh.write(data)
-                bounds[row + 1] = bounds[row] + len(data)
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
-    with open(offsets, "wb") as fh:
-        np.save(fh, bounds)
-    return int(bounds[-1])
+
+    def __init__(self, video: Path, n_clips: int, crf: int):
+        self.ranges = np.zeros((n_clips, 2), dtype=np.int64)
+        self._crf = int(crf)
+        self._written = 0
+        self._pending: deque[tuple[int, Future]] = deque()
+        self._pool = ThreadPoolExecutor(WORKERS)
+        self._fh = open(video, "wb")
+
+    def add(self, row: int, read: Callable[[], np.ndarray]) -> None:
+        """Encode ``read()`` as clip ``row``; ``read`` runs on an encoder thread."""
+        if len(self._pending) >= AHEAD:
+            self._write_next()
+        self._pending.append((row, self._pool.submit(lambda: encode(read(), self._crf))))
+
+    def _write_next(self) -> None:
+        row, future = self._pending.popleft()
+        data = future.result()
+        self._fh.write(data)
+        self.ranges[row] = (self._written, self._written + len(data))
+        self._written += len(data)
+
+    def finish(self) -> int:
+        """Write what is still encoding and close; returns the bytes written."""
+        try:
+            while self._pending:
+                self._write_next()
+        finally:
+            self.close()
+        return self._written
+
+    def close(self) -> None:
+        """Stop without writing the rest (on error)."""
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        self._pending.clear()
+        self._fh.close()

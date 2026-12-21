@@ -78,6 +78,12 @@ def _edit_header(out: Path, **movie) -> None:
     (out / HEADER_FILE).write_text(json.dumps(header), encoding="utf-8")
 
 
+def _streams(out: Path) -> list[bytes]:
+    """Each clip's h264 stream, by row."""
+    video = (out / VIDEO_FILE).read_bytes()
+    return [video[a:b] for a, b in np.load(out / OFFSETS_FILE)]
+
+
 def _clips(store: ClipStore, movie_id: str) -> list[np.ndarray]:
     rows = store.manifest.index[store.manifest["movie_id"] == movie_id]
     order = store.manifest.loc[rows, "row"].to_numpy()
@@ -111,9 +117,14 @@ def test_the_default_is_raw(tmp_path: Path) -> None:
         path.write_text(text, encoding="utf-8")
 
 
-def test_a_raw_cut_writes_only_what_it_always_wrote(tmp_path: Path) -> None:
+def test_a_raw_cut_writes_only_what_it_always_wrote(tmp_path: Path, monkeypatch) -> None:
+    from trackanno.annotate import clips
+
+    probed = []
+    monkeypatch.setattr(clips, "_in_use", lambda path: probed.append(path) or False)
     cfg = load_config(_project(tmp_path / "p"))
     out = _cut(cfg, "first")
+    assert not probed, "nothing to drop, so nothing probed"
     assert sorted(_files(out)) == sorted([HEADER_FILE, ORIGINS_FILE, CACHE_FILE, MANIFEST_FILE])
     header = json.loads((out / HEADER_FILE).read_text(encoding="utf-8"))
     assert set(header) == HEADER_KEYS, "cache.json has no storage keys"
@@ -155,6 +166,8 @@ def test_h264_reads_back_as_the_same_array(tmp_path: Path) -> None:
     _cut(raw_cfg, "first")
     out = _cut(h264_cfg, "first")
     assert not (out / CACHE_FILE).exists(), "only the video is kept"
+    ranges = np.load(out / OFFSETS_FILE)
+    assert np.any(np.diff(ranges[:, 0]) < 0), "clips are written as their cut completes"
     assert {VIDEO_FILE, OFFSETS_FILE, STORAGE_FILE} <= set(_files(out))
     assert not [n for n in _files(out) if n.endswith(".part")]
     header = json.loads((out / HEADER_FILE).read_text(encoding="utf-8"))
@@ -173,28 +186,23 @@ def test_h264_reads_back_as_the_same_array(tmp_path: Path) -> None:
         h264.close()
 
 
-def test_encoding_keeps_a_bounded_number_of_clips_ahead(tmp_path: Path, monkeypatch) -> None:
-    """A slow disk must not let encoded clips pile up in memory."""
-    requested: list[int] = []
-    ahead: list[int] = []
-    monkeypatch.setattr(clipcodec, "encode", lambda clip, crf: bytes([clip[0, 0, 0]]))
-
-    def read(row: int) -> np.ndarray:
-        requested.append(row)
-        return np.full((1, 1, 1), row % 256, np.uint8)
-
-    def slow_writer(rows):
-        for row in rows:
-            time.sleep(0.002)
-            ahead.append(max(requested, default=row) - row)
-            yield row
-
-    written = clipcodec.encode_file(read, 200, 18, tmp_path / "v.h264", tmp_path / "o.npy",
-                                    slow_writer)
-    assert written == 200 and sorted(requested) == list(range(200))
-    assert max(ahead) <= clipcodec.AHEAD, f"{max(ahead)} clips ahead"
-    assert (tmp_path / "v.h264").read_bytes() == bytes(r % 256 for r in range(200))
-    assert np.array_equal(np.load(tmp_path / "o.npy"), np.arange(201))
+def test_the_writer_keeps_a_bounded_number_of_clips_and_records_each_range(
+        tmp_path: Path, monkeypatch) -> None:
+    """A slow disk must not let clips pile up in memory; rows may arrive in any order."""
+    monkeypatch.setattr(clipcodec, "encode", lambda clip, crf: bytes(clip.ravel()))
+    rows = list(range(200))[::-1]
+    writer = clipcodec.VideoWriter(tmp_path / "v.h264", len(rows), 18)
+    waiting = []
+    for row in rows:
+        writer.add(row, lambda r=row: np.full((1, 1, 1 + r % 3), r % 256, np.uint8))
+        waiting.append(len(writer._pending))
+    written = writer.finish()
+    assert max(waiting) <= clipcodec.AHEAD
+    video = (tmp_path / "v.h264").read_bytes()
+    assert written == len(video) == sum(1 + r % 3 for r in rows)
+    for row in rows:
+        start, stop = writer.ranges[row]
+        assert video[start:stop] == bytes([row % 256]) * (1 + row % 3)
 
 
 def test_crf_0_is_lossless_at_any_size() -> None:
@@ -218,14 +226,78 @@ def test_prefetch_decodes_ahead_and_close_lets_go(tmp_path: Path) -> None:
     store = ClipStore(cfg.paths.work_dir)
     store.touch(1)
     assert store.clip(1) is store.clip(1), "a prefetched clip comes from memory"
+    store.clip(2)
+    [(handle, _lock)] = store._videos.values()
     store.close()
+    assert handle.closed, "one clips.h264 handle per movie, closed with the store"
     with pytest.raises(RuntimeError, match="closed"):
         store.clip(0)
+
+
+def test_a_clip_asked_for_twice_at_once_is_decoded_once(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    cfg = load_config(_project(tmp_path / "p", storage="h264"))
+    _cut(cfg, "first")
+    decode, calls = clipcodec.decode, []
+
+    def slow(data, shape):
+        calls.append(shape)
+        time.sleep(0.2)
+        return decode(data, shape)
+
+    monkeypatch.setattr(clipcodec, "decode", slow)
+    store = ClipStore(cfg.paths.work_dir)
+    try:
+        got = []
+        threads = [threading.Thread(target=lambda: got.append(store.clip(3))) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(calls) == 1 and len(got) == 3 and got[0] is got[1] is got[2]
+    finally:
+        store.close()
+
+
+def test_opening_reads_each_movies_files_once(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(_project(tmp_path / "p", storage="h264"))
+    _cut(cfg, "first")
+    load, loaded = np.load, []
+    monkeypatch.setattr(np, "load", lambda path, *a, **k: loaded.append(Path(path).name)
+                        or load(path, *a, **k))
+    store = ClipStore(cfg.paths.work_dir)
+    try:
+        for index in range(4):
+            store.clip(index)
+    finally:
+        store.close()
+    assert loaded.count(OFFSETS_FILE) == 1, "the ranges checked at open are the ones read"
 
 
 # --------------------------------------------------------------------------- #
 # mixed projects
 # --------------------------------------------------------------------------- #
+def test_a_streamed_cut_writes_no_raw_pixels_and_matches_the_staged_one(
+        tmp_path: Path, monkeypatch) -> None:
+    from trackanno.annotate import clips
+
+    streamed = load_config(_project(tmp_path / "streamed", storage="h264"))
+    staged = load_config(_project(tmp_path / "staged", storage="h264"))
+    cut = clips.cut_pixels
+
+    def no_raw(*args, **kwargs):
+        raise AssertionError("a streamed h264 cut writes no clips.dat")
+
+    monkeypatch.setattr(clips, "cut_pixels", no_raw)
+    out = _cut(streamed, "first")
+    monkeypatch.setattr(clips, "cut_pixels", cut)
+    monkeypatch.setattr(clips, "STREAM_LIMIT", 0)
+    fallback = _cut(staged, "first")
+    assert not (fallback / CACHE_FILE).exists()
+    assert _streams(out) == _streams(fallback), "the same clips, cut either way"
+
+
 def test_a_project_holds_both_storages_after_the_setting_changes(tmp_path: Path) -> None:
     cfg = load_config(_project(tmp_path / "p"))
     _cut(cfg, "first")
@@ -311,11 +383,11 @@ def test_a_new_quality_is_cut_from_the_movie_not_re_encoded(tmp_path: Path) -> N
     cfg = load_config(_project(tmp_path / "p"))
     out = _cut(cfg, "first")
     convert_movie(cfg, "first", "h264", 18)
-    direct = (out / VIDEO_FILE).read_bytes()
+    direct = _streams(out)
     convert_movie(cfg, "first", "h264", 35)
-    assert (out / VIDEO_FILE).read_bytes() != direct
+    assert _streams(out) != direct
     convert_movie(cfg, "first", "h264", 18)
-    assert (out / VIDEO_FILE).read_bytes() == direct, "no generation loss"
+    assert _streams(out) == direct, "no generation loss"
     assert json.loads((out / STORAGE_FILE).read_text(encoding="utf-8"))["crf"] == 18
     assert convert_movie(cfg, "first", "h264", 18).get("skipped")
 
