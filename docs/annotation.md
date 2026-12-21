@@ -11,7 +11,7 @@ value in a single-choice group commits the row and moves on once every
 | category keys | set a value (per option in `categories`) | |
 | `Right` / `Enter` | commit and next clip | `next` |
 | `Left` | previous clip | `prev` |
-| `Tab` | next unannotated clip; in review: next disagreement | `next_unannotated` |
+| `Tab` | next unannotated clip, after the last back to the first; in review: next disagreement | `next_unannotated` |
 | `Space` | play / pause | `play_pause` |
 | `o` | marker on / off | `overlay` |
 | `s` | cycle the view: centred / locked | `stabilise` |
@@ -290,13 +290,21 @@ point or change `selected_by`.
 
 The annotate queue is a seeded shuffle of all clips (`ui.shuffle`), filtered by
 the **movie** combo and by any [conditions on a value](#filtering-the-queue-by-a-value)
-set in the metrics window. On start it opens at the first unannotated clip.
+set in the metrics window. The shuffle is the same in every session; clips added
+later fall in between without moving the others.
+
+On start the screen opens where the last session left off: the same clip, the
+same movie filter and the same selector picks queued after it. This is kept in
+`work/.gui_state.json` for one annotation CSV; with none, or for another CSV, it
+opens at the first unannotated clip.
 
 `suggest.select_rule: "margin"` (quote it: unquoted `off` is a YAML boolean)
 moves the clips the model is least sure about (smallest gap between the top two
 classes) to the front, once a model has passed its reliability gate. A batch of
 20 is ranked after each background refit (`suggest.retrain_every` labels) and
-inserted right after the clip on screen. Audit-holdout clips are never ranked,
+inserted right after the clip on screen. A reopened session keeps the picks
+queued last session and ranks a new batch only if there were none or the model
+file has changed. Audit-holdout clips are never ranked,
 so the labelled part of the holdout stays a random sample. `"off"` (default)
 keeps the shuffle. With selection on, the labelled set is not a random
 sample; `selected_by` records which rows the selector chose.

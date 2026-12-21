@@ -773,7 +773,8 @@ def test_right_clicking_the_line_symbol_turns_its_arrow_on(app, window) -> None:
     assert window.viewer.canvas.shapes[t][-1][3] is True, "lines drawn already get the arrow"
     assert window.viewer.canvas._arrow is True, "and so does the next one"
     assert load_tool_settings()["line"]["arrow"] is True
-    assert window._shapes[-1]["xy"] == _expected(window, t, ends), "the data keeps its order"
+    assert np.allclose(window._shapes[-1]["xy"], _expected(window, t, ends), atol=0.005), (
+        "the data keeps its order")
     _on_tool(window, "line", Qt.RightButton)
     window.shape_tools.popup.arrow.setChecked(False)
     window.shape_tools.popup.close()

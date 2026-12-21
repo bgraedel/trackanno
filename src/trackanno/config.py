@@ -66,7 +66,7 @@ FIXED_SETTINGS: dict[str, Any] = {
     "ui.autoplay": True,
     "ui.loop": True,
     "ui.prefetch": 8,
-    "ui.resume": "first_unannotated",
+    "ui.resume": "last_position",
     "ui.shuffle_seed": 0,
     "ui.kymo_smooth_px": 0.6,
     "render.thickness": 2,

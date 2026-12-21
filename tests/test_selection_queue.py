@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import random
 
 import pytest
 
@@ -75,10 +74,11 @@ class StubSuggester:
 
 def shuffled_baseline(cfg, store) -> list[int]:
     """The seeded shuffle of the manifest that the GUI serves without a selector."""
-    order = list(store.manifest.index)
-    if cfg.ui.shuffle:
-        random.Random(0).shuffle(order)
-    return order
+    from trackanno.annotate.order import base_order
+    from trackanno.gui.app import SHUFFLE_SEED
+
+    return base_order(store.manifest["clip_id"].astype(str).tolist(), SHUFFLE_SEED,
+                      cfg.ui.shuffle)
 
 
 @pytest.fixture
