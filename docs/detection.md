@@ -58,9 +58,9 @@ The cache is uncompressed so a clip loads with one contiguous read. Keep
 network share.
 
 Caches cut before `clip_boxes.arrow` hold `clip_boxes.parquet`, one table per
-movie that the annotation screen reads whole, in the background. `trackanno
-upgrade-boxes` rewrites them per clip without re-detecting; `trackanno prepare`
-does the same for movies it finds already prepared.
+movie; the annotation screen shows their clips without overlay. `trackanno
+upgrade-boxes --config <path>` rewrites them per clip without re-detecting;
+`trackanno prepare` does the same for movies it finds already prepared.
 
 Each movie is committed at once: files are written beside their final names and
 renamed at the end, so a cancelled run leaves the previous cache intact.

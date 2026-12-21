@@ -6,7 +6,6 @@ Stage 2 needs only stage 1's files in ``work/<movie_id>/``, so it can run on ano
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import sys
@@ -18,13 +17,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ..annotate.boxes import (
-    BOXES_FILE, LEGACY_BOXES_FILE, READ_ERRORS, needs_upgrade, remove_box_files,
-    upgrade_movie, write_box_file,
-)
+from ..annotate.boxes import BOXES_FILE, LEGACY_BOXES_FILE, upgrade_reported, write_box_file
 from ..annotate.clips import (
     DETECT_FILE, DONE_FILE, FEATURES_FILE, MANIFEST_FILE, NORM_FILE, TRACKS_FILE,
-    StagedWrite, build_box_table, cache_normalizer, choose_crop_size,
+    StagedWrite, box_batches, cache_normalizer, choose_crop_size,
     finalise_geometry, plan_clips,
     specs_to_frame, write_clip_cache,
 )
@@ -631,20 +627,8 @@ def _already_prepared(cfg: Config, movie_id: str, reporter: Reporter) -> dict | 
         f"{movie_id}: already prepared ({info.get('n_clips', '?')} clips); "
         f"redo with {_REDO}"
     )
-    _upgrade_boxes(cfg.movie_dir(movie_id), reporter)
+    upgrade_reported(cfg.movie_dir(movie_id), reporter)
     return info
-
-
-def _upgrade_boxes(movie_dir: Path, reporter: Reporter) -> None:
-    """Rewrite an older overlay table one clip per batch; a failure leaves it readable."""
-    if not needs_upgrade(movie_dir):
-        return
-    reporter.stage(f"{movie_dir.name}  rewriting the overlay table per clip", None)
-    try:
-        upgrade_movie(movie_dir)
-    except READ_ERRORS as exc:
-        reporter.log(f"{movie_dir.name}: overlay table not rewritten - "
-                     f"{type(exc).__name__}: {exc}", "warning")
 
 
 # --------------------------------------------------------------------------- #
@@ -713,13 +697,10 @@ def cut_movie(
 
     # Pixels, manifest and box table commit together.
     staged = StagedWrite(out_dir)
-    boxes = build_box_table(specs, origins, tracks, cfg, cfg.n_keypoints)
     try:
-        if boxes.empty:
-            remove_box_files(out_dir)
-        else:
-            write_box_file(boxes, staged.path(BOXES_FILE))
-
+        # One clip in memory at a time.
+        has_boxes = write_box_file(box_batches(specs, origins, tracks, cfg, cfg.n_keypoints),
+                                   staged.path(BOXES_FILE))
         write_clip_cache(
             movie, specs, origins, size, out_dir, cache_normalizer(movie, detected_norm), cfg,
             progress=lambda it: reporter.track(it, f"{movie.id}  cutting clips"),
@@ -730,9 +711,10 @@ def cut_movie(
         staged.discard()
         raise
     staged.commit()
-    # Older than the new file, so never read if it stays behind.
-    with contextlib.suppress(OSError):
-        (out_dir / LEGACY_BOXES_FILE).unlink(missing_ok=True)
+    # A previous cut's overlay: the older layout, and any when this cut has no rows.
+    (out_dir / LEGACY_BOXES_FILE).unlink(missing_ok=True)
+    if not has_boxes:
+        (out_dir / BOXES_FILE).unlink(missing_ok=True)
 
     n_tracks = int(tracks["track_id"].nunique()) if not tracks.empty else 0
     info = {

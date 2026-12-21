@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from ..config import FIXED_SETTINGS, Config, Normalize
 from ..video.movies import Normalizer
@@ -27,7 +29,7 @@ MAX_CLIPS_PER_TRACK = FIXED_SETTINGS["clips.max_clips_per_track"]  # 0 is unlimi
 __all__ = [
     "ClipSpec", "clip_id_for", "plan_clips", "border_flags", "drop_border_rows",
     "too_much_border", "choose_crop_size", "finalise_geometry",
-    "build_box_table", "write_clip_cache", "cache_normalizer", "ClipStore", "StagedWrite",
+    "box_batches", "write_clip_cache", "cache_normalizer", "ClipStore", "StagedWrite",
 ]
 
 CACHE_FILE = "clips.dat"
@@ -301,13 +303,15 @@ def finalise_geometry(specs: list[ClipSpec], size: int, n_frames: int) -> np.nda
 # --------------------------------------------------------------------------- #
 # overlay geometry (target + neighbours, in cache coordinates)
 # --------------------------------------------------------------------------- #
-def build_box_table(
+def box_batches(
     specs: list[ClipSpec], origins: np.ndarray, tracks: pd.DataFrame, cfg: Config,
     n_kpts: int,
-) -> pd.DataFrame:
-    """Per clip and frame, the target's box and neighbours inside the crop, in cache pixels."""
+) -> Iterator[pa.RecordBatch]:
+    """Per clip and frame, the target's box and neighbours inside the crop, in cache pixels.
+
+    One batch per clip with rows, in clip row order."""
     if not specs or tracks.empty:
-        return pd.DataFrame()
+        return
 
     # Stable, so detections keep their order within a frame.
     order = np.argsort(tracks["frame"].to_numpy(), kind="stable")
@@ -325,7 +329,6 @@ def build_box_table(
         kpy = tracks[ky].to_numpy(dtype=np.float64)[order]
         kpc = tracks[kc].to_numpy(dtype=np.float64)[order]
 
-    parts: list[dict] = []
     for row, s in enumerate(specs):
         lo = int(np.searchsorted(frames, s.f_start, side="left"))
         hi = int(np.searchsorted(frames, s.f_end, side="left"))
@@ -362,13 +365,7 @@ def build_box_table(
                 part[kx[k]] = (kpx[lo:hi][pick, k] - x0) * sc
                 part[ky[k]] = (kpy[lo:hi][pick, k] - y0) * sc
                 part[kc[k]] = kpc[lo:hi][pick, k]
-        parts.append(part)
-
-    if not parts:
-        return pd.DataFrame()
-    return pd.DataFrame(
-        {name: np.concatenate([p[name] for p in parts]) for name in parts[0]}
-    )
+        yield pa.record_batch(part)
 
 
 # --------------------------------------------------------------------------- #
@@ -581,8 +578,10 @@ class ClipStore:
             .sort_values(["movie_id", "track_id", "f_start"], kind="stable")
             .reset_index(drop=True)
         )
-        # Overlay rows, read per clip on first use.
+        # Overlay rows, read per clip on first use; (movie_id, row) per clip.
         self.overlays = BoxRows(self.work_dir)
+        self._box_keys = list(zip(self.manifest["movie_id"].astype(str).tolist(),
+                                  self.manifest["row"].astype(int).tolist()))
         self._closed = False
         self._mm: dict[str, np.memmap] = {}
         self._origins: dict[str, np.ndarray | None] = {}
@@ -688,16 +687,10 @@ class ClipStore:
                     except Exception:
                         pass
 
-    def clip_boxes(self, index: int, wait: bool = True) -> pd.DataFrame | None:
-        """Overlay geometry for one clip, in cache pixel coordinates.
-
-        With ``wait=False`` an older single-table file is read in the background and None
-        comes back until it is in (see :class:`BoxRows`)."""
-        m = self.meta(index)
-        return self.overlays.rows(str(m["movie_id"]), int(m["row"]), wait=wait)
+    def clip_boxes(self, index: int) -> pd.DataFrame:
+        """Overlay geometry for one clip, in cache pixel coordinates."""
+        return self.overlays.rows(*self._box_keys[index])
 
     def warm_boxes(self, index: int) -> None:
         """Read a clip's overlay rows ahead of time (prefetch)."""
-        if not self._closed:
-            m = self.meta(index)
-            self.overlays.warm(str(m["movie_id"]), int(m["row"]))
+        self.overlays.warm(*self._box_keys[index])

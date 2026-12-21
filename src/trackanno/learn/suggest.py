@@ -9,7 +9,6 @@ import argparse
 import json
 import re
 import sys
-import threading
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, asdict, field
@@ -111,44 +110,8 @@ def labelled_rows(frame: pd.DataFrame, group: str) -> pd.DataFrame:
     return out[out[group].str.len() > 0]
 
 
-__all__ = ["Suggester", "train", "main", "AuditHoldout", "labelled_rows", "preload_model",
+__all__ = ["Suggester", "train", "main", "AuditHoldout", "labelled_rows",
            "MODEL_FILE", "REPORT_FILE", "CV_PREDICTIONS_FILE"]
-
-# One model file unpickled ahead of time, by (path, mtime, size); the next load takes it.
-_PRELOADED: dict[tuple, object] = {}
-_PRELOAD_LOCK = threading.Lock()
-
-
-def _model_key(path: Path) -> tuple | None:
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return str(path), stat.st_mtime_ns, stat.st_size
-
-
-def preload_model(cfg: Config) -> None:
-    """Unpickle the model now, off the UI thread; the next :class:`Suggester` takes it."""
-    import joblib
-
-    path = cfg.paths.work_dir / MODEL_FILE
-    key = _model_key(path)
-    if key is None:
-        return
-    payload = joblib.load(path)
-    with _PRELOAD_LOCK:
-        _PRELOADED.clear()
-        _PRELOADED[key] = payload
-
-
-def _unpickle(path: Path):
-    """The model file's payload: the preloaded one if the file is unchanged, else read now."""
-    import joblib
-
-    key = _model_key(path)
-    with _PRELOAD_LOCK:
-        payload = _PRELOADED.pop(key, None) if key is not None else None
-    return joblib.load(path) if payload is None else payload
 
 
 # --------------------------------------------------------------------------- #
@@ -812,6 +775,8 @@ class Suggester:
         self.load()
 
     def load(self) -> bool:
+        import joblib
+
         # Bumped first: any load, failed or not, makes old batches stale.
         self.model_epoch += 1
         self.problem = ""
@@ -835,7 +800,7 @@ class Suggester:
             self.problem = f"{CLIP_FEATURES_FILE} is missing; retrain to rebuild it"
             return False
         try:
-            payload = _unpickle(model_path)
+            payload = joblib.load(model_path)
             columns = list(payload["columns"])
             models = payload["models"]
             features = pd.read_parquet(feat_path)

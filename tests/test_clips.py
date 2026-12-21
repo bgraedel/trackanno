@@ -81,8 +81,9 @@ def test_a_cancelled_rebuild_leaves_the_old_cache_intact(tmp_path: Path) -> None
     """A rebuild that dies partway leaves every previous file byte-identical."""
     from fixtures import PIPELINE_CONFIG as CONFIG_TEXT, SyntheticMovie
 
+    from trackanno.annotate.boxes import BOXES_FILE, write_box_file
     from trackanno.annotate.clips import (
-        build_box_table, choose_crop_size, finalise_geometry, plan_clips,
+        box_batches, choose_crop_size, finalise_geometry, plan_clips,
         specs_to_frame, write_clip_cache,
     )
     from trackanno.config import load_config
@@ -98,8 +99,7 @@ def test_a_cancelled_rebuild_leaves_the_old_cache_intact(tmp_path: Path) -> None
     origins = finalise_geometry(specs, size, cfg.clips.frames)
     out_dir = cfg.movie_dir(movie.id)
     out_dir.mkdir(parents=True, exist_ok=True)
-    build_box_table(specs, origins, tracks, cfg, 0).to_parquet(
-        out_dir / "clip_boxes.parquet", index=False)
+    write_box_file(box_batches(specs, origins, tracks, cfg, 0), out_dir / BOXES_FILE)
     write_clip_cache(movie, specs, origins, size, out_dir, Normalizer(0.0, 255.0), cfg)
     specs_to_frame(specs).to_parquet(out_dir / "clips.parquet", index=False)
 

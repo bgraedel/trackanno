@@ -11,13 +11,20 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 from trackanno.annotate import boxes as boxes_module
 from trackanno.annotate.boxes import (
-    BOXES_FILE, LEGACY_BOXES_FILE, needs_upgrade, upgrade_movie, write_box_file,
+    BOXES_FILE,
+    LEGACY_BOXES_FILE,
+    OLDER_LAYOUT,
+    upgrade_movie,
+    upgrade_reported,
+    write_box_file,
 )
 from trackanno.annotate.clips import ClipStore
+from trackanno.progress import NullReporter
 
 FRAMES, SIZE = 4, 8
 
@@ -42,7 +49,11 @@ def _movie(work: Path, name: str, n: int, boxes: pd.DataFrame | None,
     if boxes is not None and legacy:
         boxes.to_parquet(movie / LEGACY_BOXES_FILE, index=False)
     elif boxes is not None:
-        write_box_file(boxes, movie / BOXES_FILE)
+        write_box_file(_batches(boxes), movie / BOXES_FILE)
+
+
+def _batches(frame: pd.DataFrame, size: int | None = None) -> list[pa.RecordBatch]:
+    return pa.Table.from_pandas(frame, preserve_index=False).to_batches(max_chunksize=size)
 
 
 def _boxes(n: int, seed: int, shuffle: bool = False) -> pd.DataFrame:
@@ -83,6 +94,16 @@ def _until(predicate, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.01)
     return False
+
+
+def _to_older_layout(movie_dir: Path) -> None:
+    """Rewrite a movie's overlay file as an older trackanno wrote it."""
+    import pyarrow.parquet as pq
+
+    with pa.OSFile(str(movie_dir / BOXES_FILE)) as source:
+        table = pa.ipc.open_file(source).read_all()
+    pq.write_table(table, movie_dir / LEGACY_BOXES_FILE)
+    (movie_dir / BOXES_FILE).unlink()
 
 
 @pytest.fixture
@@ -127,38 +148,51 @@ def test_one_clip_costs_one_batch_read(tmp_path: Path, batches) -> None:
     _movie(work, "movie_b", 5, b)
 
     store = ClipStore(work)
-    assert batches == [] and store.overlays._sources == {}, "opening reads no overlay"
+    assert batches == [] and store.overlays._files == {}, "opening reads no overlay"
     index = store.index_of("movie_b__t0002__f000000")
     pd.testing.assert_frame_equal(store.clip_boxes(index), _expected(b, 2))
     assert batches == [("movie_b", 2)], "only the shown clip is read"
 
     _all_match(store, {"movie_a": a, "movie_b": b})
     _all_match(store, {"movie_a": a, "movie_b": b})
-    assert len(batches) == len(store), "each clip is read once, then cached"
+    assert len(batches) == len(store), "each clip is read once, then kept"
     store.close()
 
 
-def test_unsorted_rows_keep_their_order_within_a_clip(tmp_path: Path) -> None:
+@pytest.mark.parametrize("size", [1, 3, 7, None])
+def test_rows_cut_anywhere_give_one_batch_per_clip(tmp_path: Path, size) -> None:
     work = tmp_path / "work"
-    current, legacy = _boxes(6, 3, shuffle=True), _boxes(4, 5, shuffle=True)
-    _movie(work, "movie_a", 6, current)
-    _movie(work, "movie_b", 4, legacy, legacy=True)
+    table = _boxes(6, 3)
+    table = table[table["row"] != 2]                     # a clip without rows
+    _movie(work, "movie_a", 6, None)
+    assert write_box_file(_batches(table, size), work / "movie_a" / BOXES_FILE)
+    with pa.OSFile(str(work / "movie_a" / BOXES_FILE)) as source:
+        assert pa.ipc.open_file(source).num_record_batches == 6
     store = ClipStore(work)
-    _all_match(store, {"movie_a": current, "movie_b": legacy})
+    _all_match(store, {"movie_a": table})
     store.close()
+
+
+def test_rows_out_of_order_or_none_write_nothing(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="order"):
+        write_box_file(_batches(_boxes(3, 1, shuffle=True)), tmp_path / "a")
+    assert not write_box_file(_batches(_boxes(3, 1).iloc[:0]), tmp_path / "b")
+    assert not (tmp_path / "b").exists()
 
 
 def test_clips_without_overlay_rows_show_no_boxes(tmp_path: Path) -> None:
     work = tmp_path / "work"
     _movie(work, "movie_a", 2, None)
     _movie(work, "movie_b", 3, _boxes(3, 4).query("row == 1"))
-    _movie(work, "movie_c", 3, _boxes(3, 4).query("row == 1"), legacy=True)
+    _movie(work, "movie_c", 3, _boxes(3, 4), legacy=True)
     store = ClipStore(work)
     for clip_id in ("movie_a__t0000__f000000", "movie_b__t0000__f000000",
-                    "movie_b__t0002__f000000", "movie_c__t0002__f000000"):
+                    "movie_b__t0002__f000000", "movie_c__t0001__f000000"):
         frame = store.clip_boxes(store.index_of(clip_id))
         assert frame.empty and list(frame.columns) == [], clip_id
     assert len(store.clip_boxes(store.index_of("movie_b__t0001__f000000"))) == FRAMES * 2
+    assert store.overlays.problem("movie_c") == OLDER_LAYOUT
+    assert store.overlays.problem("movie_a") == store.overlays.problem("movie_b") == ""
     store.close()
 
 
@@ -166,16 +200,14 @@ def test_an_unreadable_overlay_file_is_reported_once(tmp_path: Path, monkeypatch
     work = tmp_path / "work"
     _movie(work, "movie_a", 2, _boxes(2, 1))
     (work / "movie_a" / BOXES_FILE).write_bytes(b"not an arrow file")
-    opened: list[Path] = []
-    real = boxes_module._current_file
-    monkeypatch.setattr(boxes_module, "_current_file",
-                        lambda movie_dir: opened.append(movie_dir) or real(movie_dir))
+    looked: list[Path] = []
+    real = boxes_module._newest
+    monkeypatch.setattr(boxes_module, "_newest",
+                        lambda movie_dir: looked.append(movie_dir) or real(movie_dir))
     store = ClipStore(work)
     for i in range(len(store)):
-        frame = store.clip_boxes(i)
-        assert frame.empty
-    assert len(opened) == 1, "a failure is remembered, not retried per clip"
-    assert "movie_a" in store.overlays._problems
+        assert store.clip_boxes(i).empty
+    assert len(looked) == 1, "a failure is remembered, not retried per clip"
     assert store.overlays.problem("movie_a"), "the reason is kept for the status line"
     store.close()
 
@@ -189,8 +221,12 @@ def test_a_newer_older_layout_file_wins(tmp_path: Path) -> None:
     later = (work / "movie_a" / BOXES_FILE).stat().st_mtime + 5
     os.utime(work / "movie_a" / LEGACY_BOXES_FILE, (later, later))
     store = ClipStore(work)
+    assert store.clip_boxes(0).empty, "the stale per-clip file is not shown"
+    assert store.overlays.problem("movie_a") == OLDER_LAYOUT
+    store.close()
+    assert upgrade_movie(work / "movie_a")
+    store = ClipStore(work)
     _all_match(store, {"movie_a": fresh})
-    assert needs_upgrade(work / "movie_a")
     store.close()
 
 
@@ -200,7 +236,7 @@ def test_closing_the_store_lets_the_file_be_replaced(tmp_path: Path) -> None:
     store = ClipStore(work)
     store.clip_boxes(0)
     store.close()
-    write_box_file(_boxes(2, 9), tmp_path / "other")
+    write_box_file(_batches(_boxes(2, 9)), tmp_path / "other")
     os.replace(tmp_path / "other", work / "movie_a" / BOXES_FILE)
 
 
@@ -245,105 +281,43 @@ def test_the_prefetcher_reads_upcoming_clips(tmp_path: Path, batches) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# the older single-table layout
+# the upgrade from the older layout
 # --------------------------------------------------------------------------- #
-def test_an_older_table_loads_in_the_background(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    table = _boxes(3, 1)
-    _movie(work, "movie_a", 3, table, legacy=True)
-    store = ClipStore(work)
-    arrived = threading.Event()
-    store.overlays.on_ready = lambda movie: arrived.set()
-    assert store.clip_boxes(1, wait=False) is None, "the caller does not wait"
-    assert store.overlays.is_legacy("movie_a")
-    assert arrived.wait(10)
-    pd.testing.assert_frame_equal(store.clip_boxes(1, wait=False), _expected(table, 1))
-    store.close()
-
-
-def test_a_newer_request_stops_an_older_read(tmp_path: Path, monkeypatch) -> None:
-    import pyarrow.parquet as pq
-
-    work = tmp_path / "work"
-    tables = {f"movie_{k}": _boxes(2, k) for k in range(2)}
-    for name, table in tables.items():
-        _movie(work, name, 2, table, legacy=True)
-    monkeypatch.setattr(boxes_module, "LEGACY_COLUMNS_PER_READ", 1)
-    entered, release = threading.Event(), threading.Event()
-    real = pq.ParquetFile.read_row_group
-
-    def slow(self, *args, **kwargs):
-        entered.set()
-        release.wait(10)
-        return real(self, *args, **kwargs)
-
-    monkeypatch.setattr(pq.ParquetFile, "read_row_group", slow)
-    store = ClipStore(work)
-    ready: list[str] = []
-    store.overlays.on_ready = ready.append
-    first = store.index_of("movie_0__t0000__f000000")
-    second = store.index_of("movie_1__t0000__f000000")
-    assert store.clip_boxes(first, wait=False) is None
-    assert entered.wait(10)
-    assert store.clip_boxes(second, wait=False) is None   # the annotator moved on
-    release.set()
-    assert _until(lambda: ready == ["movie_1"])
-    assert list(store.overlays._tables) == ["movie_1"], "the older read was dropped"
-    store.close()
-
-
-def test_at_most_a_few_older_tables_stay_in_memory(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    n = boxes_module.LEGACY_TABLES + 2
-    for k in range(n):
-        _movie(work, f"movie_{k}", 1, _boxes(1, k), legacy=True)
-    store = ClipStore(work)
-    for i in range(len(store)):
-        store.clip_boxes(i)
-        assert len(store.overlays._tables) <= boxes_module.LEGACY_TABLES
-    store.close()
-
-
-def test_a_close_stops_the_background_read(tmp_path: Path, monkeypatch) -> None:
-    import pyarrow.parquet as pq
-
-    work = tmp_path / "work"
-    _movie(work, "movie_a", 2, _boxes(2, 1), legacy=True)
-    monkeypatch.setattr(boxes_module, "LEGACY_COLUMNS_PER_READ", 1)
-    entered = threading.Event()
-    real = pq.ParquetFile.read_row_group
-
-    def slow(self, *args, **kwargs):
-        entered.set()
-        time.sleep(0.2)
-        return real(self, *args, **kwargs)
-
-    monkeypatch.setattr(pq.ParquetFile, "read_row_group", slow)
-    store = ClipStore(work)
-    store.clip_boxes(0, wait=False)
-    assert entered.wait(10)
-    store.close()
-    assert not store.overlays._loader.is_alive(), "close waits for the read to stop"
-    os.replace(work / "movie_a" / LEGACY_BOXES_FILE, tmp_path / "moved")
-
-
-def test_the_upgrade_rewrites_older_tables_per_clip(tmp_path: Path, capsys) -> None:
+def test_the_upgrade_rewrites_older_tables_per_clip(tmp_path: Path) -> None:
     work = tmp_path / "work"
     tables = {"movie_a": _boxes(5, 1), "movie_b": _boxes(4, 2, shuffle=True)}
     for name, table in tables.items():
-        _movie(work, name, len(table["row"].unique()), table, legacy=True)
+        _movie(work, name, 5 if name == "movie_a" else 4, table, legacy=True)
     _movie(work, "movie_c", 2, _boxes(2, 3))
 
-    assert boxes_module.main(["--work-dir", str(work)]) == 0
-    assert "2 movie(s) rewritten" in capsys.readouterr().out
     for name in tables:
-        assert not needs_upgrade(work / name)
+        assert upgrade_reported(work / name, NullReporter())
         assert not (work / name / LEGACY_BOXES_FILE).exists()
-    assert upgrade_movie(work / "movie_c") is None, "nothing to do"
+        assert not list((work / name).glob("*.part"))
+    assert upgrade_movie(work / "movie_c") is False, "nothing to do"
     store = ClipStore(work)
     _all_match(store, {**tables, "movie_c": _boxes(2, 3)})
-    assert not any(store.overlays.is_legacy(m) for m in store.movie_ids)
     store.close()
+
+
+def test_a_failed_upgrade_keeps_the_older_table(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    _movie(work, "movie_a", 2, None)
+    (work / "movie_a" / LEGACY_BOXES_FILE).write_bytes(b"not parquet")
+    logged: list[tuple[str, str]] = []
+
+    class Reporter(NullReporter):
+        def log(self, message, level="info"):
+            logged.append((level, message))
+
+    assert not upgrade_reported(work / "movie_a", Reporter())
+    assert [level for level, _ in logged] == ["warning"]
+    assert (work / "movie_a" / LEGACY_BOXES_FILE).exists()
+    assert not list((work / "movie_a").glob("*.part"))
+
+
+def test_the_upgrade_command_needs_a_config(tmp_path: Path) -> None:
+    assert boxes_module.main(["--config", str(tmp_path / "missing.yaml")]) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -372,10 +346,13 @@ def two_movies(root, tmp_path) -> Path:
 
 
 def _widget(cfg, store):
+    from fixtures import suggester_for
+
     from trackanno.annotate.store import AnnotationStore
     from trackanno.gui import app as app_module
 
-    return app_module.AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    return app_module.AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg),
+                                       suggester_for(cfg))
 
 
 def test_the_annotation_screen_reads_one_clip_of_overlay(app, two_movies, monkeypatch,
@@ -391,18 +368,15 @@ def test_the_annotation_screen_reads_one_clip_of_overlay(app, two_movies, monkey
     try:
         meta = store.meta(window.order[window.position])
         assert batches == [(str(meta["movie_id"]), int(meta["row"]))]
-        assert not window._boxes_pending and len(window._boxes) > 0, "the overlay is drawn"
+        assert len(window._boxes) > 0, "the overlay is drawn"
     finally:
         window.shutdown()
         window.close()
         store.close()
 
 
-def test_an_older_table_is_drawn_when_it_arrives(app, two_movies, monkeypatch) -> None:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    from fixtures import pump
-
+def test_an_older_cache_shows_clips_without_overlay_until_upgraded(app, two_movies,
+                                                                   monkeypatch, capsys) -> None:
     from trackanno.config import load_config
     from trackanno.gui import app as app_module
 
@@ -410,24 +384,29 @@ def test_an_older_table_is_drawn_when_it_arrives(app, two_movies, monkeypatch) -
     cfg = load_config(two_movies)
     for movie in cfg.paths.work_dir.iterdir():
         if (movie / BOXES_FILE).exists():
-            with pa.OSFile(str(movie / BOXES_FILE)) as source:
-                table = pa.ipc.open_file(source).read_all()
-            pq.write_table(table, movie / LEGACY_BOXES_FILE)
-            (movie / BOXES_FILE).unlink()
+            _to_older_layout(movie)
     store = ClipStore(cfg.paths.work_dir)
     window = _widget(cfg, store)
     messages: list[str] = []
     window.status_message.connect(lambda text, ms: messages.append(text))
     try:
-        assert window._boxes_pending and window._boxes.empty, "the clip shows at once"
-        assert pump(app, lambda: not window._boxes_pending, timeout=20)
-        assert len(window._boxes) > 0, "the overlay is drawn on arrival"
-        window._note_boxes(str(store.meta(window.order[window.position])["movie_id"]))
-        assert len([m for m in messages if "upgrade-boxes" in m]) <= 1
+        assert window._boxes.empty and window._clip is not None, "the clip shows"
+        for _ in range(4):
+            window.next_clip()
+        assert window.store.overlays.problem(store.movie_ids[0]) == OLDER_LAYOUT
     finally:
         window.shutdown()
         window.close()
         store.close()
+    notes = [m for m in messages if "upgrade-boxes" in m]
+    assert len(notes) <= 1 and (not notes or str(cfg.path) in notes[0])
+
+    assert boxes_module.main(["--config", str(two_movies)]) == 0
+    assert "per clip" in capsys.readouterr().out
+    store = ClipStore(cfg.paths.work_dir)
+    assert all(store.overlays.problem(m) == "" for m in store.movie_ids)
+    assert len(store.clip_boxes(0)) > 0, "the upgraded overlay is shown"
+    store.close()
 
 
 def test_the_page_opens_the_cache_off_the_ui_thread(app, root, monkeypatch) -> None:
@@ -436,21 +415,20 @@ def test_the_page_opens_the_cache_off_the_ui_thread(app, root, monkeypatch) -> N
     from trackanno.gui.hub import Hub
     from trackanno.gui.hub import annotate as page_module
 
-    threads: list[str] = []
-    closed: list[object] = []
+    threads: list[threading.Thread] = []
+    annotations: list[object] = []
     gate = threading.Event()
 
     class Store(ClipStore):
         def __init__(self, *args, **kwargs):
-            threads.append(threading.current_thread().name)
+            threads.append(threading.current_thread())
             gate.wait(10)
             super().__init__(*args, **kwargs)
 
-        def close(self):
-            closed.append(self)
-            super().close()
-
+    real_annotations = page_module.AnnotationStore
     monkeypatch.setattr(page_module, "ClipStore", Store)
+    monkeypatch.setattr(page_module, "AnnotationStore",
+                        lambda *a: annotations.append(a) or real_annotations(*a))
     hub = Hub(str(make_project(root)))
     try:
         hub.show()
@@ -458,11 +436,13 @@ def test_the_page_opens_the_cache_off_the_ui_thread(app, root, monkeypatch) -> N
         app.processEvents()
         page = hub.pages[3]
         assert page.panel is None and "loading" in page.placeholder.text()
-        assert _until(lambda: threads) and threads[0] != threading.main_thread().name
+        assert _until(lambda: threads) and threads[0] is not threading.main_thread()
 
         hub.release_caches()                   # a cache job starts while it opens
         gate.set()
-        assert pump(app, lambda: closed, timeout=10), "the unused store is closed"
+        threads[0].join(10)
+        assert annotations == [], "a cancelled open stops before the next step"
+        app.processEvents()
         assert page.panel is None
 
         hub.go_to(0)
@@ -474,60 +454,7 @@ def test_the_page_opens_the_cache_off_the_ui_thread(app, root, monkeypatch) -> N
         app.processEvents()
 
 
-# --------------------------------------------------------------------------- #
-# the model, unpickled once before the first visit
-# --------------------------------------------------------------------------- #
-def test_the_model_is_unpickled_once_and_handed_to_the_suggester(tmp_path, monkeypatch) -> None:
-    import joblib
-
-    from trackanno.gui.hub import annotate as page
-    from trackanno.learn import suggest
-    from trackanno.learn.suggest import MODEL_FILE
-
-    class Cfg:
-        class suggest:
-            enabled = True
-
-        class paths:
-            work_dir = tmp_path
-
-    model = tmp_path / MODEL_FILE
-    model.write_bytes(b"model")
-    loaded: list[str] = []
-    release = threading.Event()
-
-    def fake_load(path):
-        loaded.append(threading.current_thread().name)
-        release.wait(5)
-        return {"payload": len(loaded)}
-
-    monkeypatch.setattr(joblib, "load", fake_load)
-    monkeypatch.setattr(page, "_MODEL_WARM", {})
-    monkeypatch.setattr(suggest, "_PRELOADED", {})
-
-    page.warm_model(Cfg)
-    page.warm_model(Cfg)                       # a second project refresh starts nothing
-    assert len(page._MODEL_WARM) == 1
-    release.set()
-    page.wait_for_model_warm()
-    assert loaded == ["trackanno-model-warm"]
-    assert suggest._unpickle(model) == {"payload": 1}, "the warm-up's result is used"
-    assert loaded == ["trackanno-model-warm"], "and not read again"
-
-    page.warm_model(Cfg)
-    suggest.preload_model(Cfg)
-    model.write_bytes(b"retrained")
-    assert suggest._unpickle(model) == {"payload": 3}, "a changed file is read afresh"
-
-    Cfg.suggest.enabled = False
-    monkeypatch.setattr(page, "_MODEL_WARM", {})
-    page.warm_model(Cfg)
-    assert page._MODEL_WARM == {}, "nothing to warm with suggestions off"
-
-
 def test_prepare_upgrades_an_already_prepared_movie(root) -> None:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
     from fixtures import StubDetector, prep_project
 
     from trackanno.detect.prepare import cut_movie, detect_movie
@@ -541,14 +468,9 @@ def test_prepare_upgrades_an_already_prepared_movie(root) -> None:
     expected = [before.clip_boxes(i) for i in range(len(before))]
     before.close()
 
-    with pa.OSFile(str(movie_dir / BOXES_FILE)) as source:
-        table = pa.ipc.open_file(source).read_all()
-    pq.write_table(table, movie_dir / LEGACY_BOXES_FILE)
-    (movie_dir / BOXES_FILE).unlink()
-    assert needs_upgrade(movie_dir)
-
+    _to_older_layout(movie_dir)
     cut_movie(movie, cfg)                         # already prepared: only the upgrade runs
-    assert not needs_upgrade(movie_dir)
+    assert (movie_dir / BOXES_FILE).exists() and not (movie_dir / LEGACY_BOXES_FILE).exists()
     after = ClipStore(cfg.paths.work_dir)
     for i, frame in enumerate(expected):
         pd.testing.assert_frame_equal(after.clip_boxes(i), frame)
