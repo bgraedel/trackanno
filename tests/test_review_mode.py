@@ -349,9 +349,11 @@ def test_reviewing_does_not_move_where_the_next_session_resumes(cfg, screen, app
     label(widget, app)
     label(widget, app)
     app.processEvents()
+    assert widget._state_writer.flush(5)
     working_on = state.read_text(encoding="utf-8")
 
     set_mode(widget, app, "review")
     widget.next_clip()
     app.processEvents()
+    assert widget._state_writer.flush(5)
     assert state.read_text(encoding="utf-8") == working_on

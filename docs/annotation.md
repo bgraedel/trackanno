@@ -294,9 +294,10 @@ set in the metrics window. The shuffle is the same in every session; clips added
 later fall in between without moving the others.
 
 On start the screen opens where the last session left off: the same clip, the
-same movie filter and the same selector picks queued after it. This is kept in
-`work/.gui_state.json` for one annotation CSV; with none, or for another CSV, it
-opens at the first unannotated clip.
+same movie filter and the same selector picks queued after it. Feature
+conditions are not kept, and neither are picks queued while they were set. This
+is kept in `work/.gui_state.json` for one annotation CSV; with none, or for
+another CSV, it opens at the first unannotated clip.
 
 `suggest.select_rule: "margin"` (quote it: unquoted `off` is a YAML boolean)
 moves the clips the model is least sure about (smallest gap between the top two

@@ -107,6 +107,7 @@ class WarmingStub:
 
     batch: list[dict] = []
     release = threading.Event()
+    model_stamp: str | None = None
 
     def __init__(self, cfg):
         self.cfg, self.ready, self.problem = cfg, True, ""
@@ -136,6 +137,7 @@ class WarmingStub:
 def stub(monkeypatch):
     monkeypatch.setattr("trackanno.gui.app.Suggester", WarmingStub)
     WarmingStub.batch = []
+    WarmingStub.model_stamp = None
     WarmingStub.release.clear()
     yield WarmingStub
     WarmingStub.release.set()
@@ -252,7 +254,7 @@ def test_the_saved_clip_and_its_picks_go_back_before_the_saved_next_clip() -> No
     queue = [0, 1, 2, 3, 8, 9, 4, 5, 6, 7]
     state = resume_state(queue, 3, ids, {8, 9}, {"c00", "c01", "c02"},
                          {"c08": {"clip_id": "c08"}, "c09": {"clip_id": "c09"}})
-    assert state == {"clip_id": "c03", "next": "c04",
+    assert state == {"clip_id": "c03", "record": None, "next": "c04",
                      "picks": [{"clip_id": "c08"}, {"clip_id": "c09"}]}
     rebuilt, anchor, records = restore(order, ids, {"c00", "c01", "c02"}, state)
     assert rebuilt == queue and anchor == 3 and len(records) == 2
@@ -436,12 +438,28 @@ def test_the_queued_picks_carry_over_to_the_next_session(
         f"the pick's reason survives the restart: {kept}")
 
 
-def test_a_new_model_reselects_after_reopening(
-    app, selecting, store, session, stub, monkeypatch
-) -> None:
-    from trackanno.gui.app import AnnotationWidget
+def test_a_pick_left_on_screen_keeps_its_reason(app, selecting, store, session, stub) -> None:
+    first = session(selecting, store)
+    stub.batch = picks_from_the_end(first)
+    stub.release.set()
+    wait_warm(first, app)
+    label(first, app)                       # the opening clip; pick 0 comes up
+    left_on = on_screen(first)
+    assert left_on == stub.batch[0]["clip_id"]
+    close(first, app)
 
-    monkeypatch.setattr(AnnotationWidget, "_model_stamp", lambda self: "model 1")
+    second = session(selecting, store)
+    assert on_screen(second) == left_on
+    chosen = label(second, app)
+    kept = decode_provenance(rows_of(session.path)[chosen][PROVENANCE_COLUMN])
+    assert kept.get("rule") == "margin" and kept.get("rank") == 0, (
+        f"recorded as the selector's pick: {kept}")
+
+
+def test_a_new_model_replaces_the_queued_picks(app, selecting, store, session, stub) -> None:
+    from trackanno.gui.app import STATE_FILE
+
+    stub.model_stamp = "model 1"
     first = session(selecting, store)
     stub.batch = picks_from_the_end(first)
     stub.release.set()
@@ -451,16 +469,119 @@ def test_a_new_model_reselects_after_reopening(
     old = [r["clip_id"] for r in stub.batch]
     close(first, app)
 
-    monkeypatch.setattr(AnnotationWidget, "_model_stamp", lambda self: "model 2")
+    stub.model_stamp = "model 2"
     stub.release.clear()
     second = session(selecting, store)
     assert on_screen(second) == left_on
-    assert unannotated_ahead(second)[:5] == old[1:], "the old picks, until scoring ends"
-    fresh = [record(second._clip_ids[i], r)
-             for r, i in enumerate(second.order[-8:-6])]
+    queued = {second._clip_ids[i] for i in second._placed}
+    assert queued == {left_on} and set(second._served) == {left_on}, (
+        f"only the clip on screen keeps its reason, not the old model's picks: {queued}")
+    fresh = [record(second._clip_ids[i], r) for r, i in enumerate(second.order[20:22])]
+    assert not {r["clip_id"] for r in fresh} & set(old)
     stub.batch = fresh
     stub.release.set()
     wait_warm(second, app)
+    fresh_ids = [r["clip_id"] for r in fresh]
     assert on_screen(second) == left_on, "the clip on screen stays"
-    assert unannotated_ahead(second)[:2] == [r["clip_id"] for r in fresh], (
-        "the new model's picks come next")
+    assert unannotated_ahead(second)[:2] == fresh_ids, "the new model's picks come next"
+    close(second, app)
+
+    saved = json.loads((selecting.paths.work_dir / STATE_FILE).read_text(encoding="utf-8"))
+    assert [p["clip_id"] for p in saved["picks"]] == fresh_ids
+    assert saved["model"] == "model 2"
+    third = session(selecting, store)
+    assert unannotated_ahead(third)[:2] == fresh_ids
+    assert {third._clip_ids[i] for i in third._placed} == {left_on, *fresh_ids}
+
+
+def test_closing_under_feature_conditions_leaves_the_clip_in_place(
+    app, cfg, store, session
+) -> None:
+    first = session(cfg, store)
+    base = list(first.order)
+    matching = {first._clip_ids[i] for i in base[10:20]}
+    first._condition_ids = lambda: matching
+    first._apply_filters()
+    app.processEvents()
+    assert len(first.order) == 10
+    first.position = len(first.order) - 1   # the last clip meeting the conditions
+    first._load()
+    left_on = on_screen(first)
+    close(first, app)
+
+    second = session(cfg, store)
+    assert on_screen(second) == left_on
+    assert second.order == base, "the clip stays where the shuffle has it"
+
+
+def test_a_visit_to_review_mode_does_not_move_the_resume_point(
+    app, cfg, store, session
+) -> None:
+    first = session(cfg, store)
+    for _ in range(4):
+        label(first, app)
+    working_on = on_screen(first)
+    first.mode_combo.setCurrentIndex(first.mode_combo.findData("review"))
+    app.processEvents()
+    first.next_clip()                       # the second label
+    app.processEvents()
+    assert on_screen(first) != working_on
+    first.mode_combo.setCurrentIndex(first.mode_combo.findData("annotate"))
+    app.processEvents()
+    assert on_screen(first) == working_on, "back where annotating stopped"
+    close(first, app)
+
+    second = session(cfg, store)
+    assert on_screen(second) == working_on
+
+
+def test_the_model_stamp_is_the_file_as_it_was_read(root) -> None:
+    from fixtures import build_case
+
+    from trackanno.learn.suggest import MODEL_FILE, Suggester
+
+    cfg, _ = build_case(root, "stamp")
+    path = cfg.paths.work_dir / MODEL_FILE
+    suggester = Suggester(cfg)
+    assert suggester.ready
+    read = path.stat()
+    assert suggester.model_stamp == f"{read.st_size}-{read.st_mtime_ns}"
+    # A refit rewrites the file after the load.
+    os.utime(path, ns=(read.st_atime_ns, read.st_mtime_ns + 10**9))
+    assert suggester.model_stamp == f"{read.st_size}-{read.st_mtime_ns}"
+    assert Suggester(cfg).model_stamp != suggester.model_stamp
+
+
+class SlowFile:
+    """A file whose writes wait until the test opens ``gate``."""
+
+    def __init__(self):
+        self.gate = threading.Event()
+        self.texts: list[str] = []
+
+    def write_text(self, text: str, encoding: str) -> None:
+        self.gate.wait(10)
+        self.texts.append(text)
+
+
+def test_the_state_is_written_off_the_gui_thread_and_never_raises(tmp_path) -> None:
+    from trackanno.annotate.order import StateWriter
+
+    writer = StateWriter(tmp_path / "state.json")
+    slow = writer.path = SlowFile()
+    started = time.monotonic()
+    for n in range(20):
+        writer.put(str(n))
+    assert time.monotonic() - started < 0.5, "putting never waits for the write"
+    assert not writer.flush(0.05), "the first write is still waiting"
+    slow.gate.set()
+    assert writer.flush(5)
+    assert slow.texts[-1] == "19" and len(slow.texts) <= 2, slow.texts
+
+    path = tmp_path / "state.json"
+    writer = StateWriter(path)
+    writer.put('{"n": 1}')
+    assert writer.flush(5) and path.read_text(encoding="utf-8") == '{"n": 1}'
+    broken = StateWriter(tmp_path / "missing" / "state.json")
+    broken.put("{}")
+    assert broken.flush(5), "a failed write is dropped"

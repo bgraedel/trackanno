@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import warnings
@@ -772,6 +773,8 @@ class Suggester:
         self._proba: dict[str, np.ndarray] = {}
         # Bumped by every `load`; a batch from an older epoch is stale.
         self.model_epoch: int = 0
+        # Size and modification time of the model file as it was read, or None.
+        self.model_stamp: str | None = None
         self.load()
 
     def load(self) -> bool:
@@ -787,6 +790,7 @@ class Suggester:
         self.context_frames = 0
         self.embedding_bases = {}
         self.embedding_specs = {}
+        self.model_stamp = None
 
         # Before any early return: membership is needed with or without a model.
         self.audit = AuditHoldout.from_csv(self.cfg, self.labels_csv or self.cfg.paths.csv)
@@ -800,7 +804,11 @@ class Suggester:
             self.problem = f"{CLIP_FEATURES_FILE} is missing; retrain to rebuild it"
             return False
         try:
-            payload = joblib.load(model_path)
+            # Stamped from the open file, so a refit writing it meanwhile cannot mismatch.
+            with open(model_path, "rb") as handle:
+                stat = os.fstat(handle.fileno())
+                payload = joblib.load(handle)
+            stamp = f"{stat.st_size}-{stat.st_mtime_ns}"
             columns = list(payload["columns"])
             models = payload["models"]
             features = pd.read_parquet(feat_path)
@@ -865,6 +873,7 @@ class Suggester:
             return False
 
         self.columns, self.models, self.features = columns, models, features
+        self.model_stamp = stamp
         matrix = features[columns].to_numpy(dtype=np.float32, copy=False)
         ids = features["clip_id"].astype(str).to_numpy()
         self._by_clip = {clip_id: matrix[i] for i, clip_id in enumerate(ids)}
