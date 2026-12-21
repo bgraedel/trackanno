@@ -1,4 +1,4 @@
-"""Background prefetch: touch upcoming clips so they are in the OS page cache."""
+"""Background prefetch: touch upcoming clips and read their movies' overlay tables."""
 
 from __future__ import annotations
 
@@ -57,5 +57,6 @@ class Prefetcher:
                     index = self._queue.popleft()
                 try:
                     self.store.touch(index)
+                    self.store.warm_boxes(index)
                 except Exception:
                     pass  # prefetch failures are harmless

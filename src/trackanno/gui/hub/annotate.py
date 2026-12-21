@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -10,8 +11,42 @@ from qtpy.QtWidgets import (
 
 from ...annotate.clips import ClipStore
 from ...annotate.store import AnnotationStore
+from ...learn.suggest import MODEL_FILE
 from ..app import AnnotationWidget
 from .base import Page
+
+# Model file -> the thread unpickling it once, per process.
+_MODEL_WARM: dict[str, threading.Thread] = {}
+MODEL_WARM_WAIT_S = 60.0
+
+
+def warm_model(cfg) -> None:
+    """Unpickle the suggestion model off the UI thread, so its imports are done before the panel opens."""
+    if not cfg.suggest.enabled:
+        return
+    path = cfg.paths.work_dir / MODEL_FILE
+    if str(path) in _MODEL_WARM:
+        return
+
+    def work():
+        try:
+            if path.exists():
+                import joblib
+
+                joblib.load(path)
+        except Exception:
+            pass                     # the panel reports a bad model when it loads it
+
+    thread = threading.Thread(target=work, name="trackanno-model-warm", daemon=True)
+    _MODEL_WARM[str(path)] = thread
+    thread.start()
+
+
+def wait_for_model_warm(cfg) -> None:
+    """Let a running warm-up finish rather than import the same libraries alongside it."""
+    thread = _MODEL_WARM.get(str(cfg.paths.work_dir / MODEL_FILE))
+    if thread is not None and thread.is_alive():
+        thread.join(MODEL_WARM_WAIT_S)
 
 
 class AnnotatePage(Page):
@@ -67,6 +102,8 @@ class AnnotatePage(Page):
         # View settings are not in the fingerprint, so apply them directly.
         if self.panel is not None and self.cfg is not None:
             self.panel.apply_view_settings(self.cfg)
+        if self.cfg is not None:
+            warm_model(self.cfg)
 
         fingerprint = self._fingerprint()
         if self.panel is not None and fingerprint == self._built_from:
@@ -96,6 +133,7 @@ class AnnotatePage(Page):
                 self.placeholder.setText(self.blocker())
                 self.stack.setCurrentWidget(self.placeholder)
             return
+        wait_for_model_warm(self.cfg)
         try:
             self._store = ClipStore(self.cfg.paths.work_dir)
             self._annotations = AnnotationStore(self.cfg.paths.csv, self.cfg)

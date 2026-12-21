@@ -6,6 +6,7 @@ Pixels are uint8 under one wide mapping per movie; the annotation window sets th
 from __future__ import annotations
 
 import json
+import threading
 import warnings
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -548,7 +549,7 @@ class ClipStore:
                 f"clip cache not found: {self.work_dir}; run `trackanno prepare` first"
             )
 
-        manifests, boxes, self._headers = [], [], {}
+        manifests, self._headers = [], {}
         self.incomplete: dict[str, str] = {}
         for movie_dir in sorted(p for p in self.work_dir.iterdir() if p.is_dir()):
             man_path = movie_dir / MANIFEST_FILE
@@ -570,13 +571,6 @@ class ClipStore:
             self._headers[movie_dir.name] = json.loads(
                 (movie_dir / HEADER_FILE).read_text(encoding="utf-8")
             )
-            box_path = movie_dir / BOXES_FILE
-            if box_path.exists():
-                bx = pd.read_parquet(box_path)
-                if not bx.empty:
-                    bx = bx.copy()
-                    bx["movie_id"] = movie_dir.name
-                    boxes.append(bx)
 
         if not manifests:
             raise FileNotFoundError(
@@ -588,10 +582,10 @@ class ClipStore:
             .sort_values(["movie_id", "track_id", "f_start"], kind="stable")
             .reset_index(drop=True)
         )
-        self.boxes = (
-            pd.concat(boxes, ignore_index=True).set_index(["movie_id", "row"]).sort_index()
-            if boxes else pd.DataFrame()
-        )
+        # Overlay tables, read per movie on first use; they grow with the clip count.
+        self._box_tables: dict[str, _BoxTable | None] = {}
+        self._box_locks: dict[str, threading.Lock] = {}
+        self._box_locks_guard = threading.Lock()
         self._closed = False
         self._mm: dict[str, np.memmap] = {}
         self._origins: dict[str, np.ndarray | None] = {}
@@ -698,12 +692,51 @@ class ClipStore:
 
     def clip_boxes(self, index: int) -> pd.DataFrame:
         """Overlay geometry for one clip, in cache pixel coordinates."""
-        if self.boxes.empty:
-            return pd.DataFrame()
         m = self.meta(index)
-        key = (m["movie_id"], int(m["row"]))
-        try:
-            out = self.boxes.loc[[key]]
-        except KeyError:
+        table = self._movie_boxes(str(m["movie_id"]))
+        if table is None:
             return pd.DataFrame()
-        return out.reset_index(drop=True)
+        return table.rows_of(int(m["row"]))
+
+    def warm_boxes(self, index: int) -> None:
+        """Read the overlay table of a clip's movie now, so its first clip does not wait (prefetch)."""
+        if not self._closed:
+            self._movie_boxes(str(self.meta(index)["movie_id"]))
+
+    def _movie_boxes(self, movie_id: str) -> _BoxTable | None:
+        """A movie's overlay table, read once; None when it has none."""
+        with self._box_locks_guard:
+            lock = self._box_locks.setdefault(movie_id, threading.Lock())
+        # Per movie, so a prefetch reading one movie does not hold up another.
+        with lock:
+            if movie_id not in self._box_tables:
+                self._box_tables[movie_id] = _BoxTable.read(
+                    self.work_dir / movie_id / BOXES_FILE)
+            return self._box_tables[movie_id]
+
+
+class _BoxTable:
+    """One movie's overlay rows, in clip row order, sliced per clip."""
+
+    def __init__(self, frame: pd.DataFrame):
+        rows = frame["row"].to_numpy()
+        if rows.size > 1 and bool(np.any(rows[1:] < rows[:-1])):
+            order = np.argsort(rows, kind="stable")
+            frame, rows = frame.take(order), rows[order]
+        self.rows = rows
+        self.frame = frame.drop(columns="row").reset_index(drop=True)
+
+    @classmethod
+    def read(cls, path: Path) -> _BoxTable | None:
+        try:
+            frame = pd.read_parquet(path)
+        except FileNotFoundError:
+            return None
+        return None if frame.empty else cls(frame)
+
+    def rows_of(self, row: int) -> pd.DataFrame:
+        lo = int(np.searchsorted(self.rows, row, side="left"))
+        hi = int(np.searchsorted(self.rows, row, side="right"))
+        if hi <= lo:
+            return pd.DataFrame()
+        return self.frame.iloc[lo:hi].reset_index(drop=True)
