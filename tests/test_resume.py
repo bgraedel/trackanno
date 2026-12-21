@@ -266,8 +266,11 @@ def test_the_saved_clip_and_its_picks_go_back_before_the_saved_next_clip() -> No
     assert rebuilt[rebuilt.index(8):rebuilt.index(8) + 3] == [8, 9, 4]
 
     # Without a saved next clip the block goes before the first unannotated one.
-    rebuilt, anchor, _ = restore(order, ids, {"c00", "c01"}, {"clip_id": "c07"})
+    rebuilt, anchor, _ = restore(order, ids, {"c00", "c01"}, {"clip_id": "c07"},
+                                 move_alone=True)
     assert rebuilt[:4] == [0, 1, 7, 2] and anchor == 7
+    assert restore(order, ids, {"c00"}, {"clip_id": "c07", "picks": []}) == (order, 7, []), (
+        "a clip nothing was queued with stays where it is")
     assert restore(order, ids, set(), {"clip_id": "gone"}) == (order, None, [])
 
 
@@ -425,6 +428,10 @@ def test_the_queued_picks_carry_over_to_the_next_session(
     assert unannotated_ahead(second) == ahead, "with the same clips ahead"
     order = list(second.order)
 
+    # The same model tops its batch up past the picks still queued.
+    extra = [c for c in (second._clip_ids[i] for i in order[30:40])
+             if c not in picks and c not in second.annotations.rows][:2]
+    stub.batch = stub.batch + [record(c, 6 + r) for r, c in enumerate(extra)]
     stub.release.set()
     wait_warm(second, app)
     assert second.order == order, "scoring with the same model leaves the queue alone"
@@ -497,10 +504,16 @@ def test_a_new_model_replaces_the_queued_picks(app, selecting, store, session, s
 def test_closing_under_feature_conditions_leaves_the_clip_in_place(
     app, cfg, store, session
 ) -> None:
+    from types import SimpleNamespace
+
+    from trackanno.gui.app import STATE_FILE
+
     first = session(cfg, store)
     base = list(first.order)
     matching = {first._clip_ids[i] for i in base[10:20]}
+    first._conditions = lambda: [SimpleNamespace(label="beat_hz > 1")]
     first._condition_ids = lambda: matching
+    first._sync_conditions = lambda n: None
     first._apply_filters()
     app.processEvents()
     assert len(first.order) == 10
@@ -508,6 +521,8 @@ def test_closing_under_feature_conditions_leaves_the_clip_in_place(
     first._load()
     left_on = on_screen(first)
     close(first, app)
+    saved = json.loads((cfg.paths.work_dir / STATE_FILE).read_text(encoding="utf-8"))
+    assert saved["clip_id"] == left_on and "next" not in saved, saved
 
     second = session(cfg, store)
     assert on_screen(second) == left_on
@@ -535,6 +550,28 @@ def test_a_visit_to_review_mode_does_not_move_the_resume_point(
     assert on_screen(second) == working_on
 
 
+def test_back_from_review_mode_the_queued_picks_are_still_ahead(
+    app, selecting, store, session, stub
+) -> None:
+    first = session(selecting, store)
+    stub.batch = picks_from_the_end(first)
+    stub.release.set()
+    wait_warm(first, app)
+    label(first, app)                       # the opening clip; pick 0 comes up
+    left_on, ahead = on_screen(first), unannotated_ahead(first)
+    assert left_on == stub.batch[0]["clip_id"]
+    stub.batch = []                         # a new batch would queue nothing
+    first.mode_combo.setCurrentIndex(first.mode_combo.findData("review"))
+    app.processEvents()
+    first.mode_combo.setCurrentIndex(first.mode_combo.findData("annotate"))
+    app.processEvents()
+    assert on_screen(first) == left_on
+    assert unannotated_ahead(first) == ahead, "the picks are still queued"
+    chosen = label(first, app)
+    kept = decode_provenance(rows_of(session.path)[chosen][PROVENANCE_COLUMN])
+    assert kept.get("rule") == "margin" and kept.get("rank") == 0, kept
+
+
 def test_the_model_stamp_is_the_file_as_it_was_read(root) -> None:
     from fixtures import build_case
 
@@ -553,13 +590,13 @@ def test_the_model_stamp_is_the_file_as_it_was_read(root) -> None:
 
 
 class SlowFile:
-    """A file whose writes wait until the test opens ``gate``."""
+    """Writes that wait until the test opens ``gate``."""
 
     def __init__(self):
         self.gate = threading.Event()
         self.texts: list[str] = []
 
-    def write_text(self, text: str, encoding: str) -> None:
+    def write(self, text: str) -> None:
         self.gate.wait(10)
         self.texts.append(text)
 
@@ -568,7 +605,8 @@ def test_the_state_is_written_off_the_gui_thread_and_never_raises(tmp_path) -> N
     from trackanno.annotate.order import StateWriter
 
     writer = StateWriter(tmp_path / "state.json")
-    slow = writer.path = SlowFile()
+    slow = SlowFile()
+    writer._write = slow.write
     started = time.monotonic()
     for n in range(20):
         writer.put(str(n))
@@ -582,6 +620,9 @@ def test_the_state_is_written_off_the_gui_thread_and_never_raises(tmp_path) -> N
     writer = StateWriter(path)
     writer.put('{"n": 1}')
     assert writer.flush(5) and path.read_text(encoding="utf-8") == '{"n": 1}'
+    writer.put('{"n": 2}')
+    assert writer.flush(5) and path.read_text(encoding="utf-8") == '{"n": 2}'
+    assert [p.name for p in tmp_path.iterdir()] == ["state.json"], "no temporary file left"
     broken = StateWriter(tmp_path / "missing" / "state.json")
     broken.put("{}")
     assert broken.flush(5), "a failed write is dropped"

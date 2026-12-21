@@ -455,6 +455,7 @@ class _LockedCsv:
     """An annotation store whose every write fails like a CSV open in Excel."""
 
     path = None
+    rows: dict = {}
 
     def _locked(self, *a, **k):
         raise PermissionError(13, "The process cannot access the file")

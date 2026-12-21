@@ -35,7 +35,9 @@ from ..infer.agreement import differs, load_cv_predictions
 from ..video.movies import pixel_size_um
 from ..view.overlay import FOLLOW_LABELS, FOLLOW_MODES, build_clip_view
 from ..annotate.shapes import tidy_shapes
-from ..annotate.store import MARKS_COLUMN, AnnotationStore, decode_marks, plain_json
+from ..annotate.store import (
+    MARKS_COLUMN, AnnotationStore, decode_marks, encode_provenance, plain_json,
+)
 from ..learn.suggest import Suggester
 from .contrast import ContrastBar
 from .panels import CategoryPanel, MetadataPanel
@@ -71,9 +73,14 @@ REVIEW_SUGGESTION_NOTE = "no suggestion here: this model was fitted on this labe
 
 
 def _usable_record(record) -> bool:
-    """Whether a saved selector record can go to the CSV, which needs a clip and a rule."""
-    return (isinstance(record, dict) and bool(record.get("clip_id"))
-            and isinstance(record.get("rule"), str) and bool(record["rule"].strip()))
+    """Whether a saved selector record names a clip and can go to the CSV."""
+    if not isinstance(record, dict) or not record.get("clip_id"):
+        return False
+    try:
+        encode_provenance(record)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 class AnnotationWidget(QWidget):
@@ -128,18 +135,15 @@ class AnnotationWidget(QWidget):
         # Bumped on reload; retrains from older generations are dropped.
         self._suggester_generation = 0
         self.suggester = Suggester(cfg) if cfg.suggest.enabled else None
-        # The model file the suggester was loaded from, and the one behind the queued picks.
-        self._suggester_stamp = getattr(self.suggester, "model_stamp", None)
+        # The model file behind the queued picks.
         self._picks_stamp: str | None = None
         # Picks restored from the last session by this same model: scoring at open keeps them.
         self._keep_restored = False
         # Selector records by clip_id, and the queue entries the selector moved.
         self._served: dict[str, dict] = {}
         self._placed: set[int] = set()
-        # The queue is cut down by the metrics window's feature conditions.
-        self._conditioned = False
-        # The clip annotate mode was on when review mode was entered.
-        self._annotate_clip: str | None = None
+        # The last queue state saved in annotate mode, to go back to after review mode.
+        self._last_state: dict | None = None
         self._state_writer = StateWriter(cfg.paths.work_dir / STATE_FILE)
         self._shut_down = False
 
@@ -505,17 +509,14 @@ class AnnotationWidget(QWidget):
                 )
 
     # -------------------------------------------------------------- filters -- #
-    def _apply_filters(self, initial: bool = False, resume: dict | None = None,
-                       keep: str | None = None) -> None:
-        """Rebuild the queue; ``resume`` is a saved queue state to continue from, ``keep``
-        a clip to stay on in place of the one on screen."""
+    def _apply_filters(self, initial: bool = False, resume: dict | None = None) -> None:
+        """Rebuild the queue; ``resume`` is a queue state from ``_usable_state`` to
+        continue from in place of the clip on screen."""
         current_id = None
         if not initial and self.order:
             # Commit first so a half-typed note is kept.
             self._commit()
             current_id = self._clip_ids[self.order[self.position]]
-        if keep is not None:
-            current_id = keep
 
         manifest = self.store.manifest
         mask = manifest["clip_id"].notna()
@@ -526,7 +527,6 @@ class AnnotationWidget(QWidget):
             mask &= manifest["clip_id"].isin(self.annotations.done_ids)
         self._before_conditions = int(mask.sum())
         allowed = self._condition_ids()
-        self._conditioned = allowed is not None
         if allowed is not None:
             mask &= manifest["clip_id"].astype(str).isin(allowed)
         self._sync_conditions(int(mask.sum()))
@@ -590,19 +590,29 @@ class AnnotationWidget(QWidget):
             return None
         if not isinstance(state, dict) or not state.get("clip_id"):
             return None
+        key = self._state_key()
         # A state without "csv" names no file and is taken as this one's.
-        if state.get("csv", self._state_key()) != self._state_key():
+        if state.get("csv", key) != key:
             return None
+        return self._usable_state(state)
+
+    def _usable_state(self, state: dict) -> dict:
+        """``state`` with its clip's record if usable and the picks the current model made.
+
+        ``legacy`` marks a state naming only the clip, which then moves up to the first
+        unannotated clip.
+        """
         record = state.get("record")
         if not (_usable_record(record) and record["clip_id"] == state["clip_id"]):
-            state["record"] = None
-        if "picks" in state:
-            picks = state["picks"]
-            if not (isinstance(picks, list)
-                    and self.cfg.suggest.enabled and self.cfg.suggest.selection_on):
-                picks = []
-            state["picks"] = [p for p in picks if _usable_record(p)]
-        return state
+            record = None
+        picks = state.get("picks")
+        if not (isinstance(picks, list) and self.cfg.suggest.enabled
+                and self.cfg.suggest.selection_on
+                and state.get("model") == self._suggester_stamp):
+            # None queued, or picked by another model: a new batch replaces them.
+            picks = []
+        return {**state, "legacy": "picks" not in state, "record": record,
+                "picks": [p for p in picks if _usable_record(p)]}
 
     def _select_movie(self, movie_id) -> None:
         """Set the movie filter without rebuilding the queue."""
@@ -615,25 +625,23 @@ class AnnotationWidget(QWidget):
 
     def _restore_queue(self, state: dict) -> int | None:
         """Put the saved clip and its picks back in the queue; return its entry."""
-        stamp = state.get("model")
-        if state.get("picks") and stamp != self._suggester_stamp:
-            # Picked by another model: the new batch replaces them.
-            state = {**state, "picks": []}
         self.order, anchor, records = restore(
-            self.order, self._clip_ids, self.annotations.done_ids, state)
-        if anchor is not None and state.get("record"):
-            self._served[self._clip_ids[anchor]] = state["record"]
-            self._placed.add(anchor)
-        if not records:
-            return anchor
+            self.order, self._clip_ids, self.annotations.rows, state,
+            move_alone=state["legacy"])
+        if anchor is not None and state["record"]:
+            self._serve(anchor, state["record"])
         for record in records:
-            clip_id = str(record["clip_id"])
-            self._served[clip_id] = record
-            self._placed.add(self.store.index_of(clip_id))
-        # The same model would pick the same clips again.
-        self._picks_stamp = stamp
-        self._keep_restored = True
+            self._serve(self.store.index_of(str(record["clip_id"])), record)
+        if records:
+            # The same model would pick the same clips again.
+            self._picks_stamp = self._suggester_stamp
+            self._keep_restored = True
         return anchor
+
+    def _serve(self, index: int, record: dict) -> None:
+        """Mark queue entry ``index`` as placed by the selector, for ``record``'s reason."""
+        self._served[self._clip_ids[index]] = record
+        self._placed.add(index)
 
     def _empty_reason(self) -> str:
         """Why the current filter shows nothing."""
@@ -668,20 +676,26 @@ class AnnotationWidget(QWidget):
             self._agreement_problem = f"the fold predictions could not be read ({exc})"
 
     def _on_mode_changed(self, _index: int) -> None:
-        if not self.reviewing and self.order:
-            self._annotate_clip = self._clip_ids[self.order[self.position]]
         self.mode = self.mode_combo.currentData() or "annotate"
         self.review_note.setVisible(self.reviewing)
         if self.reviewing:
             self._refresh_fold_answers()
-        # Back from reviewing: annotating goes on where it stopped.
-        self._apply_filters(keep=None if self.reviewing else self._annotate_clip)
+            self._apply_filters()
+        else:
+            # Back from reviewing: annotating goes on where it stopped.
+            last = self._last_state
+            self._apply_filters(resume=None if last is None else self._usable_state(last))
         self._status({
             "annotate": "annotating the clips still to do",
             "review": "reviewing labels, oldest first; Tab jumps to a disagreement",
         }[self.mode], 10000)
 
     # ------------------------------------------------------------ selection -- #
+    @property
+    def _suggester_stamp(self) -> str | None:
+        """The model file the current suggester was loaded from."""
+        return getattr(self.suggester, "model_stamp", None)
+
     def _queue_with_batch(self, order: list[int], anchor: int | None) -> list[int]:
         """``order`` with the selector's picks moved to just after ``anchor`` (or the front).
 
@@ -698,11 +712,10 @@ class AnnotationWidget(QWidget):
             if index is None or index == anchor or index in picked:
                 continue
             picked.append(index)
-            self._served[self._clip_ids[index]] = record
+            self._serve(index, record)
         if not picked:
             return order
         taken = set(picked)
-        self._placed |= taken
         self._picks_stamp = self._suggester_stamp
 
         rest = [i for i in order if i not in taken]
@@ -935,12 +948,14 @@ class AnnotationWidget(QWidget):
             return
         try:
             state = resume_state(self.order, self.position, self._clip_ids, self._placed,
-                                 self.annotations.done_ids, self._served, self._conditioned)
+                                 self.annotations.rows, self._served,
+                                 filtered=bool(self._conditions()))
             state.update(csv=self._state_key(), movie=self.movie_combo.currentData(),
                          model=self._picks_stamp if state["picks"] else None)
             text = json.dumps(plain_json(state))
         except (TypeError, ValueError):
             return
+        self._last_state = state
         self._state_writer.put(text)
 
     # ------------------------------------------------------------ labelling -- #
@@ -1201,7 +1216,6 @@ class AnnotationWidget(QWidget):
             suggester.model_epoch = max(suggester.model_epoch,
                                         getattr(previous, "model_epoch", 0) + 1)
         self.suggester = suggester
-        self._suggester_stamp = getattr(suggester, "model_stamp", None)
         self._keep_restored = False
         if self.order:
             self._resuggest(self._clip_ids[self.order[self.position]])

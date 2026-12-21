@@ -42,7 +42,8 @@ def resume_state(order: Sequence[int], position: int, clip_ids: Sequence[str],
     if filtered:
         return state
     after = None
-    for index in order[position + 1:]:
+    for n in range(position + 1, len(order)):
+        index = order[n]
         if index not in placed:
             after = clip_ids[index]
             break
@@ -54,14 +55,13 @@ def resume_state(order: Sequence[int], position: int, clip_ids: Sequence[str],
 
 
 def restore(order: Sequence[int], clip_ids: Sequence[str], done: Collection[str],
-            state: Mapping) -> tuple[list[int], int | None, list[dict]]:
+            state: Mapping, move_alone: bool = False) -> tuple[list[int], int | None, list[dict]]:
     """``order`` with the saved clip and its picks back where the saved queue had them.
 
-    The clip moves only if the selector placed it or clips after it, or if the state
-    names nothing but the clip. It then goes, with the picks still to do, right
-    before the saved ``next`` clip; without one, before the first unannotated clip.
-    Returns the order, the saved clip's entry (``None`` if it is not in ``order``)
-    and the picks kept.
+    The clip moves only if the selector placed it or clips after it, or with
+    ``move_alone``. It then goes, with the picks still to do, right before the saved
+    ``next`` clip; without one, before the first unannotated clip. Returns the order,
+    the saved clip's entry (``None`` if it is not in ``order``) and the picks kept.
     """
     where = {clip_ids[i]: i for i in order}
     anchor = where.get(str(state.get("clip_id")))
@@ -70,14 +70,12 @@ def restore(order: Sequence[int], clip_ids: Sequence[str], done: Collection[str]
 
     block, records = [anchor], []
     for record in state.get("picks") or ():
-        if not isinstance(record, Mapping):
-            continue
         index = where.get(str(record.get("clip_id")))
         if index is None or index in block or clip_ids[index] in done:
             continue
         block.append(index)
         records.append(dict(record))
-    if len(block) == 1 and not state.get("record") and "picks" in state:
+    if len(block) == 1 and not state.get("record") and not move_alone:
         return list(order), anchor, []
 
     moved = set(block)
@@ -98,7 +96,8 @@ class StateWriter:
     """Writes the newest text given to a file on a worker thread.
 
     A text not yet written is replaced by a newer one; a failed write is dropped and
-    the same text is tried again next time.
+    the same text is tried again next time. Each write goes through a temporary file,
+    so the file is never left half written.
     """
 
     def __init__(self, path: Path):
@@ -130,11 +129,16 @@ class StateWriter:
                 if text == self._written:
                     continue
             try:
-                self.path.write_text(text, encoding="utf-8")
+                self._write(text)
             except Exception:                   # noqa: BLE001 (a share may fail any way)
                 continue
             with self._lock:
                 self._written = text
+
+    def _write(self, text: str) -> None:
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(self.path)
 
     def flush(self, timeout: float) -> bool:
         """Wait for the pending write; False if it did not finish in ``timeout`` s."""
