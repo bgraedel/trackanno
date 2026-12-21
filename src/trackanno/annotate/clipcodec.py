@@ -13,7 +13,6 @@ import sys
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 
@@ -25,7 +24,7 @@ PRESET = "faster"
 TIMEOUT_S = 120
 # Parallel encoders, one x264 thread each.
 WORKERS = max(1, min(8, (os.cpu_count() or 2) - 1))
-# Clips handed to the encoders and not yet written.
+# Clips handed to the encoders and not yet written, so memory stays bounded.
 AHEAD = 2 * WORKERS
 
 
@@ -52,7 +51,6 @@ def _run(args: list[str], data) -> bytes:
 
 def encode(clip: np.ndarray, crf: int) -> bytes:
     """``(T, H, W)`` uint8 as one H.264 stream at x264 ``crf``."""
-    # No copy for a C-ordered uint8 array, a memmap row included.
     clip = np.ascontiguousarray(clip, dtype=np.uint8)
     if clip.ndim != 3 or 0 in clip.shape:
         raise ValueError(f"a clip is (frames, height, width), got {clip.shape}")
@@ -95,11 +93,11 @@ class VideoWriter:
         self._pool = ThreadPoolExecutor(WORKERS)
         self._fh = open(video, "wb")
 
-    def add(self, row: int, read: Callable[[], np.ndarray]) -> None:
-        """Encode ``read()`` as clip ``row``; ``read`` runs on an encoder thread."""
+    def add(self, row: int, clip: np.ndarray) -> None:
+        """Encode ``clip`` as clip ``row``."""
         if len(self._pending) >= AHEAD:
             self._write_next()
-        self._pending.append((row, self._pool.submit(lambda: encode(read(), self._crf))))
+        self._pending.append((row, self._pool.submit(encode, clip, self._crf)))
 
     def _write_next(self) -> None:
         row, future = self._pending.popleft()

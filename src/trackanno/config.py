@@ -827,7 +827,7 @@ class Clips(_Section):
     storage: str = knob("raw", "How clip pixels are kept: raw, or h264 video, lossy and about "
                         "six times smaller. Only the annotation window shows clip pixels; "
                         "measurements and features come from the tracks. Applies to clips cut "
-                        "from now on; `trackanno clip-storage` converts those already cut.",
+                        "from now on; redo the clips stage to convert those already cut.",
                         choices=("raw", "h264"))
     crf: int = knob(18, "h264 quality, x264's CRF: lower keeps more detail and takes more disk; "
                     "0 is lossless. At 18 the error stayed below the camera noise of the movies "
