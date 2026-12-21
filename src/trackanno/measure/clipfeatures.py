@@ -343,7 +343,8 @@ def feature_cache_key(cfg: Config) -> str:
     state = {
         "feature_version": FEATURE_VERSION,
         "pca_max_rows": emb.PCA_MAX_ROWS,
-        "clips": _plain(cfg.clips),
+        # Features come from the tracks, so how clip pixels are stored does not count.
+        "clips": {k: v for k, v in _plain(cfg.clips).items() if k not in ("storage", "crf")},
         "spectral": [_plain(cfg.spectral), SPECTRAL_HOP],
         "fixed": {k: v for k, v in FIXED_SETTINGS.items() if k.startswith("clips.")},
         "pose": [bool(cfg.is_pose), int(cfg.n_keypoints), bool(cfg.centerline.enabled),

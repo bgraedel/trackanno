@@ -42,6 +42,7 @@ value stops the load with a one-line message.
 | `clips.follow` | `smooth` | `smooth`, `fixed` or `track` |
 | `clips.pad`, `clips.crop_size` | `1.6`, `auto` | crop margin and cache size |
 | `clips.min_clip_frames` | `40` | detected frames a window needs |
+| `clips.storage`, `clips.crf` | `raw`, `18` | clip pixels uncompressed, or as lossy `h264` video at x264 CRF `crf`; see [Clip storage](detection.md#clip-storage) |
 | `features.enabled` | `true` | save detector embeddings during detection |
 | `spectral.window` | `75` | frames the beat spectrum is measured over |
 | `suggest.*` | | see [the suggester](suggester.md#settings) |

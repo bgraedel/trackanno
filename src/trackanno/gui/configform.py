@@ -101,6 +101,8 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
         ("clips.pad", "float", "crop padding", {"max": 8.0, "step": 0.1}),
         ("clips.crop_size", "autonum", "cache crop size", {"max": 1024, "step": 16}),
         ("normalize.mode", "choice", "intensity mapping", {}),
+        ("clips.storage", "choice", "clip storage", {}),
+        ("clips.crf", "int", "h264 quality (CRF)", {}),
     ]),
     ("Annotating", "Who is labelling, and how the clips arrive.", [
         ("ui.annotator", "text", "annotator name", {}),

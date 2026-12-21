@@ -807,7 +807,15 @@ class AnnotationWidget(QWidget):
         index = self.order[self.position]
         meta = self.store.meta(index)
 
-        self._clip = self.store.clip(index)
+        try:
+            self._clip = self.store.clip(index)
+        except Exception as exc:
+            # An h264 clip that will not decode: nothing is labelled against the previous
+            # clip's pixels; _commit saves nothing while _clip is None.
+            self._blank_clip()
+            self._status(f"clip {meta['clip_id']} could not be read, so nothing is saved for "
+                         f"it: {exc}")
+            return
         self._boxes = self.store.clip_boxes(index)
         origins = self.store.origins(index)
         if origins is None:
@@ -1004,7 +1012,7 @@ class AnnotationWidget(QWidget):
     def _commit(self) -> bool:
         """Write the clip on screen. ``_commit_refused`` says whether input was kept back."""
         self._commit_refused = False
-        if not self.order:
+        if not self.order or self._clip is None:
             return False
         meta = self.store.meta(self.order[self.position])
         values = self.categories.values()
@@ -1816,8 +1824,10 @@ class AnnotationWidget(QWidget):
         if self.metrics_window is not None:
             self.metrics_window.hide()
         # Drop views on the cache's memory map so Windows can rewrite it.
-        self._clip = None
-        self._boxes = None
-        if hasattr(self.viewer, "clear"):
-            self.viewer.clear()
+        self._blank_clip()
+
+    def _blank_clip(self) -> None:
+        """Show no clip and hold no view on the cache."""
+        self._clip = self._boxes = None
+        self.viewer.clear()
         self.contrast.clear()

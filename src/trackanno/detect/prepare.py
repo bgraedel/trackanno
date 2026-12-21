@@ -703,7 +703,7 @@ def cut_movie(
         elif (out_dir / BOXES_FILE).exists():
             (out_dir / BOXES_FILE).unlink()
 
-        write_clip_cache(
+        pixel_bytes = write_clip_cache(
             movie, specs, origins, size, out_dir, cache_normalizer(movie, detected_norm), cfg,
             progress=lambda it: reporter.track(it, f"{movie.id}  cutting clips"),
             staged=staged,
@@ -736,7 +736,7 @@ def cut_movie(
     _write_json(out_dir / DONE_FILE, info)
 
     if specs:
-        mb = len(specs) * cfg.clips.frames * size * size / 1e6
+        mb = pixel_bytes / 1e6
         reporter.log(
             f"-> {n_tracks} tracks, {len(specs)} clips, crop {size}px "
             f"({mb:.0f} MB cache) in {info['seconds']:.0f}s"
