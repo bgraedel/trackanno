@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
+from trackanno.annotate.boxes import BOXES_FILE, write_box_file
 from trackanno.annotate.clips import (
-    ClipStore, MANIFEST_FILE, build_box_table, choose_crop_size, finalise_geometry,
+    ClipStore, MANIFEST_FILE, box_batches, choose_crop_size, finalise_geometry,
     plan_clips, specs_to_frame, write_clip_cache,
 )
 from trackanno.config import load_config
@@ -197,7 +199,7 @@ def built(tmp_path_factory):
     specs = plan_clips(tracks, movie.id, movie.n_frames, cfg)
     size = choose_crop_size(specs, cfg)
     origins = finalise_geometry(specs, size, cfg.clips.frames)
-    boxes = build_box_table(specs, origins, tracks, cfg, 0)
+    boxes = pa.Table.from_batches(list(box_batches(specs, origins, tracks, cfg, 0))).to_pandas()
 
     out_dir = cfg.movie_dir(movie.id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -205,7 +207,7 @@ def built(tmp_path_factory):
     manifest["source_file"] = str(movie.path)
     manifest["series"] = 0
     manifest["channel"] = 0
-    boxes.to_parquet(out_dir / "clip_boxes.parquet", index=False)
+    write_box_file(box_batches(specs, origins, tracks, cfg, 0), out_dir / BOXES_FILE)
     write_clip_cache(movie, specs, origins, size, out_dir, Normalizer(0.0, 255.0), cfg)
     manifest.to_parquet(out_dir / MANIFEST_FILE, index=False)
 
@@ -410,7 +412,7 @@ def test_a_moving_crop_stays_in_range_and_on_the_target(cfg, movie, tracks, monk
     assert origins[..., 0].max() + spec.crop_w <= movie.width
     assert origins[..., 1].max() + spec.crop_h <= movie.height
 
-    tgt = build_box_table(specs, origins, tracks, cfg, 0)
+    tgt = pa.Table.from_batches(list(box_batches(specs, origins, tracks, cfg, 0))).to_pandas()
     tgt = tgt[tgt["is_target"]]
     inside = ((tgt["x1"] >= -1) & (tgt["y1"] >= -1)
               & (tgt["x2"] <= size + 1) & (tgt["y2"] <= size + 1))

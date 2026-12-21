@@ -52,7 +52,7 @@ trackanno prepare --self-test --tile 320 --movies <id>
 | `crash.py` | the crash log, the running-step note and the free-RAM check |
 | `video/` | movie reading (TIFF, ND2) and the shared model registry (`models.py`) |
 | `detect/` | `prepare.py` (the `prepare` command), tiling, tracker backends, detector embeddings |
-| `annotate/` | clip planning and cache (`clips.py`), h264 clips (`clipcodec.py`), the annotation CSV (`store.py`), the shapes file (`shapes.py`), `reassociate.py` (`repair-links`) |
+| `annotate/` | clip planning and cache (`clips.py`), h264 clips (`clipcodec.py`), overlay rows per clip (`boxes.py`, `upgrade-boxes`), the annotation CSV (`store.py`), the shapes file (`shapes.py`), `reassociate.py` (`repair-links`) |
 | `measure/` | per-frame track series, beat spectra, kymograph, clip features, embeddings |
 | `learn/` | `suggest.py` (the `suggest` command), `select.py` (margin selection) |
 | `infer/` | dense windows, bout decoding, `predict.py`, `transitions.py`, `figures.py`, CV agreement |

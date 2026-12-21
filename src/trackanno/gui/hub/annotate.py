@@ -10,8 +10,27 @@ from qtpy.QtWidgets import (
 
 from ...annotate.clips import ClipStore
 from ...annotate.store import AnnotationStore
+from ...learn.suggest import Suggester
 from ..app import AnnotationWidget
 from .base import Page
+
+OPEN_JOB = "open-annotate"
+
+
+def _open(cfg, reporter):
+    """What the panel is built from, read off the UI thread; stops between steps when cancelled."""
+    store = ClipStore(cfg.paths.work_dir)
+    reporter.raise_if_cancelled()
+    annotations = AnnotationStore(cfg.paths.csv, cfg)
+    reporter.raise_if_cancelled()
+    suggester = Suggester(cfg) if cfg.suggest.enabled else None
+    if cfg.is_pose and cfg.n_keypoints >= 2:
+        reporter.raise_if_cancelled()
+        # The first kymograph's imports; one thread at a time imports scipy.
+        import scipy.interpolate  # noqa: F401
+
+        from ...measure import instantaneous  # noqa: F401
+    return store, annotations, suggester
 
 
 class AnnotatePage(Page):
@@ -20,6 +39,7 @@ class AnnotatePage(Page):
         self.panel: AnnotationWidget | None = None
         self._store = None
         self._annotations = None
+        # The fingerprint of the panel, built or being opened.
         self._built_from = None
 
         self.placeholder = QLabel("")
@@ -69,7 +89,8 @@ class AnnotatePage(Page):
             self.panel.apply_view_settings(self.cfg)
 
         fingerprint = self._fingerprint()
-        if self.panel is not None and fingerprint == self._built_from:
+        if (self.panel is not None or self.bg_running(OPEN_JOB)) \
+                and fingerprint == self._built_from:
             return  # nothing this panel depends on changed
         self._teardown()
         self._built_from = None
@@ -83,28 +104,45 @@ class AnnotatePage(Page):
 
     def refresh_gate(self) -> None:
         # A cache job started: release the panel.
-        if self.hub.cache_job_running and self.panel is not None:
+        if self.hub.cache_job_running and (self.panel is not None or self.bg_running(OPEN_JOB)):
             self._teardown()
             self._built_from = None
             self.placeholder.setText(self.blocker())
             self.stack.setCurrentWidget(self.placeholder)
 
     def ensure_loaded(self) -> None:
-        """Build the panel on first visit (it reads the manifest and starts prefetch)."""
+        """Open the panel on first visit: files are read off the UI thread, then it is built."""
         if self.panel is not None or self.blocker():
             if self.blocker():
                 self.placeholder.setText(self.blocker())
                 self.stack.setCurrentWidget(self.placeholder)
             return
-        try:
-            self._store = ClipStore(self.cfg.paths.work_dir)
-            self._annotations = AnnotationStore(self.cfg.paths.csv, self.cfg)
-            self.panel = AnnotationWidget(self.cfg, self._store, self._annotations)
-        except Exception as exc:
-            self.placeholder.setText(f"could not open the clip cache:\n{exc}")
-            self.stack.setCurrentWidget(self.placeholder)
+        if self.bg_running(OPEN_JOB):
             return
-        self._built_from = self._fingerprint()
+        self.placeholder.setText("loading the clip cache...")
+        self.stack.setCurrentWidget(self.placeholder)
+        cfg, self._built_from = self.cfg, self._fingerprint()
+        self.run_bg(OPEN_JOB, lambda reporter: _open(cfg, reporter), done=self._build,
+                    failed=self._open_failed)
+
+    def _open_failed(self, message: str) -> None:
+        self.placeholder.setText(f"could not open the clip cache:\n{message}")
+        self.stack.setCurrentWidget(self.placeholder)
+
+    def _build(self, opened) -> None:
+        """Build the panel on the UI thread from what the open job read."""
+        if self.panel is not None or self.blocker() or self._fingerprint() != self._built_from:
+            if self.hub.stack.currentWidget() is self:
+                self.ensure_loaded()
+            return
+        store, annotations, suggester = opened
+        try:
+            panel = AnnotationWidget(self.cfg, store, annotations, suggester)
+        except Exception as exc:
+            store.close()
+            self._open_failed(str(exc))
+            return
+        self._store, self._annotations, self.panel = store, annotations, panel
         self.panel.status_message.connect(self.status_message)
         # Not refresh_status, which would rebuild this panel; the project total comes from the store.
         self.panel.counts_changed.connect(
@@ -115,6 +153,7 @@ class AnnotatePage(Page):
         self.panel.setFocus()
 
     def _teardown(self) -> None:
+        self._jobs.cancel(OPEN_JOB)
         if self.panel is not None:
             self.panel.shutdown()
             self.stack.removeWidget(self.panel)

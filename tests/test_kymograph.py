@@ -394,11 +394,13 @@ def _panel(root, pose: bool):
     from trackanno.annotate.clips import ClipStore
     from trackanno.annotate.store import AnnotationStore
     from trackanno.config import load_config
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     cfg = load_config(make_project(root, pose=pose))
     store = ClipStore(cfg.paths.work_dir)
-    return cfg, AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    return cfg, AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg),
+                                 suggester_for(cfg))
 
 
 def test_the_panel_shows_and_follows_it_on_a_pose_project(app, root: Path) -> None:

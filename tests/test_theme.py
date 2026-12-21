@@ -55,13 +55,14 @@ def test_the_annotation_screen_buttons_keep_their_size(app, root, tmp_path) -> N
     from trackanno.annotate.clips import ClipStore
     from trackanno.annotate.store import AnnotationStore
     from trackanno.config import load_config
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
     from trackanno.gui.theme import compact_button
 
     cfg = load_config(make_project(root))
     cfg.paths.csv = tmp_path / "buttons.csv"
     store = ClipStore(cfg.paths.work_dir)
-    panel = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    panel = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg), suggester_for(cfg))
     try:
         panel.viewer.pause()
         app.processEvents()

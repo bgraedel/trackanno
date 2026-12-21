@@ -32,12 +32,13 @@ def store(cfg):
 @pytest.fixture
 def window(app, cfg, store, tmp_path, monkeypatch):
     """A shown annotation window with the kymograph on, writing to a fresh CSV."""
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
     from trackanno.gui.viewprefs import save_view
 
     save_view(show_kymograph=True)
     monkeypatch.setattr(cfg.paths, "csv", tmp_path / "annotations.csv")
-    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg), suggester_for(cfg))
     window.messages = []
     window.status_message.connect(lambda text, _timeout: window.messages.append(text))
     window.resize(1200, 820)
@@ -232,12 +233,15 @@ def test_the_show_menu_hides_the_kymograph(app, window, metrics) -> None:
 def test_a_box_only_project_plots_box_columns_only(app, root, tmp_path, monkeypatch) -> None:
     from fixtures import make_project
 
+    from fixtures import suggester_for
+
     from trackanno.gui.app import AnnotationWidget
 
     plain = load_config(make_project(root))
     plain.paths.csv = tmp_path / "plain.csv"
     store = ClipStore(plain.paths.work_dir)
-    window = AnnotationWidget(plain, store, AnnotationStore(plain.paths.csv, plain))
+    window = AnnotationWidget(plain, store, AnnotationStore(plain.paths.csv, plain),
+                              suggester_for(plain))
     table = _feature_table(_clip_id(window))
     monkeypatch.setattr("trackanno.gui.metrics.cached_clip_features", lambda cfg: table)
     try:

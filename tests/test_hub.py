@@ -225,16 +225,20 @@ def fixture_hub(app, root):
 
     from trackanno.gui.hub import Hub
 
+    from fixtures import annotate_panel
+
     hub = Hub(str(make_project(root)))
     hub.show()
     hub.go_to(3)
-    app.processEvents()
+    annotate_panel(app, hub)
     yield hub
     hub.close()
     app.processEvents()
 
 
 def test_a_cache_job_locks_the_annotate_page(app, fixture_hub) -> None:
+    from fixtures import annotate_panel
+
     hub = fixture_hub
     assert hub.pages[3].panel is not None, "the annotate page loads normally"
 
@@ -248,8 +252,7 @@ def test_a_cache_job_locks_the_annotate_page(app, fixture_hub) -> None:
 
     hub.set_cache_job(False)
     hub.go_to(3)
-    app.processEvents()
-    assert hub.pages[3].panel is not None, "it reopens once the job finishes"
+    assert annotate_panel(app, hub) is not None, "it reopens once the job finishes"
 
 
 def test_a_new_model_file_keeps_the_annotate_panel(app, fixture_hub) -> None:
@@ -278,7 +281,7 @@ def test_training_hands_the_new_model_to_the_open_annotator(app, fixture_hub) ->
 
 
 def test_an_annotator_rename_reaches_the_csv(app, root, tmp_path) -> None:
-    from fixtures import make_project
+    from fixtures import annotate_panel, make_project
 
     from trackanno.config import load_config
     from trackanno.gui.hub import Hub
@@ -296,7 +299,7 @@ def test_an_annotator_rename_reaches_the_csv(app, root, tmp_path) -> None:
     try:
         hub.show()
         hub.go_to(3)
-        app.processEvents()
+        annotate_panel(app, hub)
         before = hub.pages[3]._fingerprint()
 
         write_config(config, {"ui.annotator": "bob"})
@@ -305,8 +308,7 @@ def test_an_annotator_rename_reaches_the_csv(app, root, tmp_path) -> None:
         assert hub.pages[3]._fingerprint() != before, "the rename moves the fingerprint"
 
         hub.go_to(3)
-        app.processEvents()
-        panel = hub.pages[3].panel
+        panel = annotate_panel(app, hub)
         group = hub.cfg.categories[0]
         panel.categories.toggle(group.name, group.options[0].name)
         app.processEvents()

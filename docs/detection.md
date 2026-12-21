@@ -48,7 +48,7 @@ In `work/<movie_id>/`:
 | `norm.json` | the intensity mapping the detector sees, and the range the clip cache maps to 8 bits |
 | `detect_done.json` | detection marker and fingerprint |
 | `clips.parquet` | one row per clip, with its crop rectangle and scale |
-| `clip_boxes.parquet` | overlay geometry in cache coordinates |
+| `clip_boxes.arrow` | overlay geometry in cache coordinates, one record batch per clip |
 | `clips.dat` | cropped pixels, uncompressed `uint8` memmap |
 | `clips.h264`, `clip_offsets.npy`, `clip_storage.json` | the same pixels as H.264 video, instead of `clips.dat` ([Clip storage](#clip-storage)) |
 | `cache.json` | cache header, with the raw intensities of 0 and 255 |
@@ -57,6 +57,11 @@ In `work/<movie_id>/`:
 By default the cache is uncompressed so a clip loads with one contiguous read. Keep
 `paths.work_dir` on a local disk; `trackanno prepare` warns when it is on a
 network share.
+
+Caches cut before `clip_boxes.arrow` hold `clip_boxes.parquet`, one table per
+movie; the annotation screen shows their clips without overlay. `trackanno
+upgrade-boxes --config <path>` rewrites them per clip without re-detecting;
+`trackanno prepare` does the same for movies it finds already prepared.
 
 Each movie is committed at once: files are written beside their final names and
 renamed at the end, so a cancelled run leaves the previous cache intact.
@@ -165,7 +170,7 @@ Security rules, since loading a checkpoint runs code:
 | stage | writes | needs |
 |---|---|---|
 | `--stage detect` | `norm.json`, `tracks.parquet`, `instance_features.npy`, `detect_done.json` | the model, a GPU |
-| `--stage clips` | `clips.dat` (or the h264 files), `clips.parquet`, `clip_boxes.parquet`, `cache.json`, `prepare_done.json` | the movie |
+| `--stage clips` | `clips.dat` (or the h264 files), `clips.parquet`, `clip_boxes.arrow`, `cache.json`, `prepare_done.json` | the movie |
 
 Only the first group has to travel.
 

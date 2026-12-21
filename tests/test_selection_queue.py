@@ -84,6 +84,7 @@ def shuffled_baseline(cfg, store) -> list[int]:
 @pytest.fixture
 def build(app, cfg, store, root):
     """Factory for a real widget over a CSV of its own; shut down after the test."""
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     made = []
@@ -92,7 +93,7 @@ def build(app, cfg, store, root):
         path = root / f"{name}.csv"
         path.unlink(missing_ok=True)
         annotations = AnnotationStore(path, cfg)
-        widget = AnnotationWidget(cfg, store, annotations)
+        widget = AnnotationWidget(cfg, store, annotations, suggester_for(cfg))
         made.append((widget, path))
         app.processEvents()
         return widget, annotations, path

@@ -85,6 +85,13 @@ class ManyClips:
     def clip_boxes(self, index: int):
         return self._store.clip_boxes(self._src(index))
 
+    def warm_boxes(self, index: int) -> None:
+        self._store.warm_boxes(self._src(index))
+
+    @property
+    def overlays(self):
+        return self._store.overlays
+
     def origins(self, index: int):
         return self._store.origins(self._src(index))
 
@@ -152,6 +159,8 @@ def record(clip_id: str, rank: int) -> dict:
 @pytest.fixture
 def session(app, root, request):
     """Factory: open the annotation screen on ``<test name>.csv``; ``close`` ends one."""
+    from fixtures import suggester_for
+
     from trackanno.gui.app import AnnotationWidget
 
     path = root / f"{request.node.name}.csv"
@@ -159,7 +168,8 @@ def session(app, root, request):
     opened = []
 
     def open_(config, store):
-        widget = AnnotationWidget(config, store, AnnotationStore(path, config))
+        widget = AnnotationWidget(config, store, AnnotationStore(path, config),
+                                  suggester_for(config))
         widget.messages = []
         widget.status_message.connect(lambda text, _t: widget.messages.append(text))
         opened.append(widget)
@@ -317,6 +327,8 @@ def test_a_reopened_session_opens_where_the_labelling_stopped(app, cfg, store, s
 
 
 def test_a_state_saved_for_another_csv_is_not_used(app, cfg, store, session, root) -> None:
+    from fixtures import suggester_for
+
     from trackanno.gui.app import AnnotationWidget
 
     first = session(cfg, store)
@@ -326,7 +338,7 @@ def test_a_state_saved_for_another_csv_is_not_used(app, cfg, store, session, roo
 
     other = root / "another.csv"
     other.unlink(missing_ok=True)
-    widget = AnnotationWidget(cfg, store, AnnotationStore(other, cfg))
+    widget = AnnotationWidget(cfg, store, AnnotationStore(other, cfg), suggester_for(cfg))
     try:
         app.processEvents()
         assert widget.position == 0, "a fresh CSV opens on the first clip"

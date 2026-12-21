@@ -17,10 +17,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..annotate.boxes import BOXES_FILE, LEGACY_BOXES_FILE, upgrade_reported, write_box_file
 from ..annotate.clips import (
     DETECT_FILE, DONE_FILE, FEATURES_FILE, MANIFEST_FILE, NORM_FILE, TRACKS_FILE,
-    BOXES_FILE,
-    StagedWrite, build_box_table, cache_normalizer, choose_crop_size,
+    StagedWrite, box_batches, cache_normalizer, choose_crop_size,
     finalise_geometry, plan_clips,
     specs_to_frame, write_clip_cache,
 )
@@ -627,6 +627,7 @@ def _already_prepared(cfg: Config, movie_id: str, reporter: Reporter) -> dict | 
         f"{movie_id}: already prepared ({info.get('n_clips', '?')} clips); "
         f"redo with {_REDO}"
     )
+    upgrade_reported(cfg.movie_dir(movie_id), reporter)
     return info
 
 
@@ -696,13 +697,10 @@ def cut_movie(
 
     # Pixels, manifest and box table commit together.
     staged = StagedWrite(out_dir)
-    boxes = build_box_table(specs, origins, tracks, cfg, cfg.n_keypoints)
     try:
-        if not boxes.empty:
-            boxes.to_parquet(staged.path(BOXES_FILE), index=False)
-        elif (out_dir / BOXES_FILE).exists():
-            (out_dir / BOXES_FILE).unlink()
-
+        # One clip in memory at a time.
+        has_boxes = write_box_file(box_batches(specs, origins, tracks, cfg, cfg.n_keypoints),
+                                   staged.path(BOXES_FILE))
         pixel_bytes = write_clip_cache(
             movie, specs, origins, size, out_dir, cache_normalizer(movie, detected_norm), cfg,
             progress=lambda it: reporter.track(it, f"{movie.id}  cutting clips"),
@@ -713,6 +711,10 @@ def cut_movie(
         staged.discard()
         raise
     staged.commit()
+    # A previous cut's overlay: the older layout, and any when this cut has no rows.
+    (out_dir / LEGACY_BOXES_FILE).unlink(missing_ok=True)
+    if not has_boxes:
+        (out_dir / BOXES_FILE).unlink(missing_ok=True)
 
     n_tracks = int(tracks["track_id"].nunique()) if not tracks.empty else 0
     info = {

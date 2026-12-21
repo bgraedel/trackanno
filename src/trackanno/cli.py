@@ -16,6 +16,7 @@ COMMANDS: dict[str, tuple[str, str]] = {
     "render": ("trackanno.view.render", "draw annotated boxes onto the movies"),
     "transitions": ("trackanno.infer.transitions", "transition rates and dwell times"),
     "repair-links": ("trackanno.annotate.reassociate", "re-link orphaned labels to current clips"),
+    "upgrade-boxes": ("trackanno.annotate.boxes", "rewrite older overlay tables one clip at a time"),
 }
 
 GUI_MODULE = "trackanno.gui.hub"

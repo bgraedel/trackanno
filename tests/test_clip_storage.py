@@ -280,7 +280,7 @@ def test_an_h264_cache_that_does_not_match_is_refused(tmp_path: Path) -> None:
 
 def test_a_clip_that_will_not_decode_is_blanked_not_labelled(app, root, tmp_path,
                                                             monkeypatch) -> None:
-    from fixtures import make_project
+    from fixtures import make_project, suggester_for
 
     from trackanno.annotate.store import AnnotationStore
     from trackanno.gui.app import AnnotationWidget
@@ -288,7 +288,7 @@ def test_a_clip_that_will_not_decode_is_blanked_not_labelled(app, root, tmp_path
     cfg = load_config(make_project(root))
     monkeypatch.setattr(cfg.paths, "csv", tmp_path / "annotations.csv")
     store = ClipStore(cfg.paths.work_dir)
-    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg), suggester_for(cfg))
     said: list[str] = []
     window.status_message.connect(lambda text, _timeout: said.append(text))
     try:

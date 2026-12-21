@@ -53,6 +53,20 @@ def pump(app, predicate, timeout: float = 30.0) -> bool:
     return False
 
 
+def annotate_panel(app, hub, timeout: float = 30.0):
+    """The hub's annotation panel, once its background open has landed."""
+    page = hub.pages[3]
+    pump(app, lambda: page.panel is not None, timeout)
+    return page.panel
+
+
+def suggester_for(cfg):
+    """The suggester the hub hands the annotation panel; the panel module's, so stubs apply."""
+    from trackanno.gui import app
+
+    return app.Suggester(cfg) if cfg.suggest.enabled else None
+
+
 # --------------------------------------------------------------------------- #
 # a synthetic movie
 # --------------------------------------------------------------------------- #
@@ -177,8 +191,9 @@ def make_project(root: Path | None = None, pose: bool = False) -> Path:
     if cached is not None and cached.exists():
         return cached
 
+    from trackanno.annotate.boxes import BOXES_FILE, write_box_file
     from trackanno.annotate.clips import (
-        build_box_table, choose_crop_size, finalise_geometry, plan_clips,
+        box_batches, choose_crop_size, finalise_geometry, plan_clips,
         specs_to_frame, write_clip_cache,
     )
     from trackanno.config import load_config
@@ -208,9 +223,8 @@ def make_project(root: Path | None = None, pose: bool = False) -> Path:
     origins = finalise_geometry(specs, size, cfg.clips.frames)
     out = cfg.movie_dir(movie.id)
     out.mkdir(parents=True, exist_ok=True)
-    build_box_table(
-        specs, origins, tracks, cfg, N_KEYPOINTS if pose else 0
-    ).to_parquet(out / "clip_boxes.parquet", index=False)
+    write_box_file(box_batches(specs, origins, tracks, cfg, N_KEYPOINTS if pose else 0),
+                   out / BOXES_FILE)
     write_clip_cache(movie, specs, origins, size, out, Normalizer(0.0, 255.0), cfg)
 
     # The source columns prepare_movie adds; the store writes them into every row.

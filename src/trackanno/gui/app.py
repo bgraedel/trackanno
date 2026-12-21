@@ -28,6 +28,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout, QWidget, QWidgetAction,
 )
 
+from ..annotate.boxes import OLDER_LAYOUT
 from ..annotate.clips import ClipStore
 from ..annotate.order import StateWriter, base_order, restore, resume_state
 from ..config import FIXED_SETTINGS, Config
@@ -92,7 +93,8 @@ class AnnotationWidget(QWidget):
     suggester_built = Signal(object, int)  # retrained suggester, its generation
     selection_warmed = Signal(object)
 
-    def __init__(self, cfg: Config, store: ClipStore, annotations: AnnotationStore, parent=None):
+    def __init__(self, cfg: Config, store: ClipStore, annotations: AnnotationStore,
+                 suggester: Suggester | None, parent=None):
         super().__init__(parent)
         self.cfg = cfg
         self.store = store
@@ -125,6 +127,8 @@ class AnnotationWidget(QWidget):
         self._commit_refused = False
         self._clip = None
         self._boxes = None
+        # Overlay notes already on the status line.
+        self._box_notes: set[str] = set()
         # The clip's crop origin per frame and its scale, to map shapes to movie pixels.
         self._origins = None
         self._scale = 1.0
@@ -134,7 +138,7 @@ class AnnotationWidget(QWidget):
         self._retrain_thread = None
         # Bumped on reload; retrains from older generations are dropped.
         self._suggester_generation = 0
-        self.suggester = Suggester(cfg) if cfg.suggest.enabled else None
+        self.suggester = suggester
         # The model file behind the queued picks.
         self._picks_stamp: str | None = None
         # Picks restored from the last session by this same model: scoring at open keeps them.
@@ -164,7 +168,6 @@ class AnnotationWidget(QWidget):
 
         self._build_ui()
         self._bind_shortcuts()
-        self._warm_spline_import()
         self.model_refreshed.connect(self._refresh_selection)
         self.suggester_built.connect(self._adopt_suggester)
         self.selection_warmed.connect(self._on_selection_warmed)
@@ -836,6 +839,7 @@ class AnnotationWidget(QWidget):
 
         self.metadata.update_from(meta, self.store.origins(index))
         self._update_kymograph(self._boxes, meta)
+        self._note_boxes(str(meta["movie_id"]))
         self._sync_metrics()
         self._update_series()
 
@@ -860,6 +864,18 @@ class AnnotationWidget(QWidget):
         self._update_progress(index, meta, (time.perf_counter() - started) * 1000)
         self.prefetcher.around(self.order, self.position)
         self._save_state()
+
+    def _note_boxes(self, movie_id: str) -> None:
+        """Say once why a movie shows no overlay; once for all movies of an older cache."""
+        problem = self.store.overlays.problem(movie_id)
+        if problem == OLDER_LAYOUT:
+            note = ("clips cut by an older trackanno show no overlay; run "
+                    f"trackanno upgrade-boxes --config {self.cfg.path}")
+        else:
+            note = problem and f"no overlay for {movie_id}: {problem}"
+        if note and note not in self._box_notes:
+            self._box_notes.add(note)
+            self._status(note, 15000)
 
     def _resuggest(self, clip_id: str) -> None:
         """Set the suggestion and its note for ``clip_id``."""
@@ -1154,21 +1170,6 @@ class AnnotationWidget(QWidget):
         self.kymo_view.set_sign_mode(cfg.ui.kymo_sign)
         if self.metrics_window is not None:
             self.metrics_window.set_config(cfg)
-
-    def _warm_spline_import(self) -> None:
-        """Import scipy off the UI thread ahead of the first kymograph."""
-        if not self._kymograph_wanted():
-            return
-        import threading
-
-        def work():
-            try:
-                import scipy.interpolate  # noqa: F401
-            except Exception:
-                pass          # surfaces at first use
-
-        threading.Thread(target=work, name="trackanno-spline-warm",
-                         daemon=True).start()
 
     def _update_kymograph(self, boxes, meta=None) -> None:
         """Recompute the kymograph for the clip on screen, unless a plot covers it."""

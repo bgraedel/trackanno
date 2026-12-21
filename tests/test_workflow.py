@@ -11,7 +11,7 @@ import pytest
 import yaml
 from qtpy.QtCore import Qt
 from fixtures import (
-    PREPARE_CONFIG, StubDetector, make_project, no_detector, prep_project, pump,
+    PREPARE_CONFIG, StubDetector, annotate_panel, make_project, no_detector, prep_project, pump,
 )
 
 # Generated GUI fixture projects live here for the whole run.
@@ -437,8 +437,9 @@ def test_a_run_started_elsewhere_is_finished_not_repeated(root: Path) -> None:
 
 def test_pose_keypoint_names_survive_the_handoff(root: Path) -> None:
     """A machine that never loads the checkpoint gets the names from the handoff."""
-    import pandas as pd
+    import pyarrow as pa
 
+    from trackanno.annotate.boxes import BOXES_FILE
     from trackanno.config import load_config
     from trackanno.detect.prepare import cut_movie, detect_movie
 
@@ -454,9 +455,10 @@ def test_pose_keypoint_names_survive_the_handoff(root: Path) -> None:
 
     cut_movie(movie, laptop)
     assert list(laptop.keypoints.nodes) == ["head", "base"], "names come from the handoff"
-    boxes = pd.read_parquet(cfg.movie_dir(movie.id) / "clip_boxes.parquet")
-    assert {"kp_x_0", "kp_y_0", "kp_x_1", "kp_y_1"} <= set(boxes.columns), (
-        sorted(c for c in boxes.columns if c.startswith("kp_")))
+    with pa.OSFile(str(cfg.movie_dir(movie.id) / BOXES_FILE)) as source:
+        columns = pa.ipc.open_file(source).schema.names
+    assert {"kp_x_0", "kp_y_0", "kp_x_1", "kp_y_1"} <= set(columns), (
+        sorted(c for c in columns if c.startswith("kp_")))
 
 
 def test_detections_from_a_different_config_are_refused(root: Path) -> None:
@@ -811,8 +813,7 @@ def test_cache_is_released_before_detection(app) -> None:
     hub = Hub(str(config_path))
     hub.show()
     hub.go_to(3)
-    app.processEvents()
-    panel = hub.pages[3].panel
+    panel = annotate_panel(app, hub)
     assert panel is not None
 
     movie = str(panel.store.meta(panel.order[panel.position])["movie_id"])
@@ -1051,7 +1052,7 @@ def cache_hub(app):
     window = Hub(str(make_project()))
     window.show()
     window.go_to(3)
-    app.processEvents()
+    annotate_panel(app, window)
     yield window
     window.close()
     app.processEvents()
@@ -1106,8 +1107,7 @@ def test_later_steps_unlock_while_annotating(app, tmp_path) -> None:
         assert not hub.page(ExportPage).tasks.run_button.isEnabled(), "Export starts locked"
 
         hub.go_to(3)
-        app.processEvents()
-        panel = hub.pages[3].panel
+        panel = annotate_panel(app, hub)
         group = hub.cfg.categories[0]
         for _ in range(3):
             panel.categories.toggle(group.name, group.options[0].name)

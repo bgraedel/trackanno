@@ -248,7 +248,7 @@ class TrackCutter:
         return out, self._marks(first, n, origins)
 
     def _marks(self, first: int, n: int, origins: np.ndarray) -> pd.DataFrame:
-        """Box table for these frames in ``build_box_table`` layout; undetected frames omitted."""
+        """Overlay rows for these frames in the ``box_batches`` layout; undetected frames omitted."""
         scale = self.crop.scale
         span = slice(first, first + n)
         present = self._present[span]

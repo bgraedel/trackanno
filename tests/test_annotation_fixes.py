@@ -66,6 +66,7 @@ class StubSuggester:
 
 @pytest.fixture
 def widget(cfg, store, root, app, monkeypatch, request):
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     StubSuggester.built = []
@@ -73,7 +74,7 @@ def widget(cfg, store, root, app, monkeypatch, request):
     monkeypatch.setattr("trackanno.gui.app.Suggester", StubSuggester)
     path = root / f"{request.node.name}.csv"
     path.unlink(missing_ok=True)
-    w = AnnotationWidget(cfg, store, AnnotationStore(path, cfg))
+    w = AnnotationWidget(cfg, store, AnnotationStore(path, cfg), suggester_for(cfg))
     yield w
     w.shutdown()
     w.close()

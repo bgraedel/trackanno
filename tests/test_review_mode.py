@@ -31,12 +31,13 @@ def store(cfg):
 
 def build(cfg, store, root, name: str):
     """A real widget over a CSV of its own."""
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     path = root / f"{name}.csv"
     path.unlink(missing_ok=True)
     annotations = AnnotationStore(path, cfg)
-    return AnnotationWidget(cfg, store, annotations), annotations, path
+    return AnnotationWidget(cfg, store, annotations, suggester_for(cfg)), annotations, path
 
 
 @pytest.fixture

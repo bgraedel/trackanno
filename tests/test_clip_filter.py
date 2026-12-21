@@ -88,10 +88,11 @@ def store(cfg):
 @pytest.fixture
 def window(app, cfg, store, tmp_path, monkeypatch):
     """A shown annotation window writing to a fresh CSV."""
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     monkeypatch.setattr(cfg.paths, "csv", tmp_path / "annotations.csv")
-    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg), suggester_for(cfg))
     window.messages = []
     window.status_message.connect(lambda text, _timeout: window.messages.append(text))
     window.resize(1200, 820)

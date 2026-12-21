@@ -32,10 +32,11 @@ def store(cfg):
 @pytest.fixture
 def window(app, cfg, store, tmp_path, monkeypatch):
     """A shown annotation window writing to a fresh CSV; ``window.messages`` collects status."""
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     monkeypatch.setattr(cfg.paths, "csv", tmp_path / "annotations.csv")
-    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg))
+    window = AnnotationWidget(cfg, store, AnnotationStore(cfg.paths.csv, cfg), suggester_for(cfg))
     window.messages = []
     window.status_message.connect(lambda text, _timeout: window.messages.append(text))
     window.show()
@@ -256,6 +257,7 @@ def test_a_marked_frame_is_framed_on_the_picture(app, window) -> None:
 
 
 def test_a_reopened_window_resumes_on_an_unlabelled_clip(app, cfg, store, window) -> None:
+    from fixtures import suggester_for
     from trackanno.gui.app import AnnotationWidget
 
     group = cfg.categories[0]
@@ -263,7 +265,7 @@ def test_a_reopened_window_resumes_on_an_unlabelled_clip(app, cfg, store, window
         window.categories.toggle(group.name, group.options[0].name)
         app.processEvents()
     reloaded = AnnotationStore(cfg.paths.csv, cfg)
-    again = AnnotationWidget(cfg, store, reloaded)
+    again = AnnotationWidget(cfg, store, reloaded, suggester_for(cfg))
     try:
         app.processEvents()
         assert not reloaded.is_done(_current_id(again))
