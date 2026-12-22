@@ -203,10 +203,12 @@ def tracks_with_clips(manifest: pd.DataFrame, tracks: pd.DataFrame) -> Iterator[
 
 
 def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
-                        write: bool = True, reuse_beats: bool = True) -> pd.DataFrame:
+                        write: bool = True, reuse_beats: bool = True,
+                        parallel: bool = True) -> pd.DataFrame:
     """One feature row per clip over every prepared movie; ``write`` saves table, bases and beats.
 
-    ``reuse_beats=False`` computes the beat series again instead of reading ``beats.npz``.
+    ``reuse_beats=False`` computes the beat series again instead of reading ``beats.npz``;
+    ``parallel=False`` stays in this process.
     """
     from . import beatcache
     from ..progress import NullReporter
@@ -245,7 +247,7 @@ def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
     caches = {m: beatcache.BeatCache(cfg, work / m, movie, reuse=reuse_beats, write=write)
               for m, movie in movies.items()}
     beatcache.fill(((caches[m], tracks_with_clips(man, tracks_by_movie[m]))
-                    for m, man in manifest.groupby("movie_id", sort=True)), reporter)
+                    for m, man in manifest.groupby("movie_id", sort=True)), reporter, parallel)
 
     rows: list[dict] = []
     reporter.stage("clip features", len(manifest))

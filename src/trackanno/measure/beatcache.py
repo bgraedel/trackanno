@@ -10,8 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+from concurrent.futures import BrokenExecutor
+from contextlib import closing
 from pathlib import Path
-from typing import Iterable, NamedTuple
+from typing import Iterable, Iterator, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -28,6 +31,8 @@ BEATS_FILE = "beats.npz"
 # Below this many frames one process finishes before the workers have started.
 PARALLEL_MIN_FRAMES = 5_000
 MAX_WORKERS = 32
+# joblib has one pool per process: cancelling a run would stop another thread's workers.
+_POOL_LOCK = threading.Lock()
 
 
 class Beats(NamedTuple):
@@ -90,8 +95,9 @@ class BeatCache:
         self._saved = False                              # the entries can be read back
 
     def _state_key(self, tracks_path: Path) -> str:
-        st = tracks_path.stat()
-        return json.dumps([FEATURE_VERSION, self.settings, st.st_size, st.st_mtime_ns])
+        # The content, not the modification time: that changes when work/ is copied.
+        digest = hashlib.blake2b(tracks_path.read_bytes(), digest_size=16).hexdigest()
+        return json.dumps([FEATURE_VERSION, self.settings, digest])
 
     def _digest(self, tdf: pd.DataFrame) -> str:
         values = tdf[self._columns].to_numpy(dtype=np.float64)
@@ -187,13 +193,46 @@ def _workers(n_tracks: int, n_frames: int) -> int:
     return max(1, min(joblib.cpu_count() - 1, n_tracks, MAX_WORKERS))
 
 
-def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter) -> None:
+def _parallel(jobs: list[tuple], n_workers: int, reporter) -> Iterator[Beats]:
+    """Each job's series in order from worker processes, ending early if the workers fail."""
+    import joblib
+
+    while not _POOL_LOCK.acquire(timeout=0.2):
+        reporter.raise_if_cancelled()
+    try:
+        # The default backend does not import the caller's main module in its workers, so scripts
+        # and notebooks need no guard.
+        results = joblib.Parallel(n_jobs=n_workers, return_as="generator", max_nbytes=None)(
+            joblib.delayed(compute)(tdf, cache.settings) for cache, _, tdf in jobs)
+        try:
+            yield from results
+        finally:
+            results.close()
+    except (BrokenExecutor, OSError) as exc:
+        reporter.log(f"worker processes failed ({type(exc).__name__}); continuing in one process",
+                     "warning")
+    finally:
+        _POOL_LOCK.release()
+
+
+def _results(jobs: list[tuple], n_workers: int, reporter) -> Iterator[Beats]:
+    """Each job's series in order, in this process where the workers give none."""
+    done = 0
+    if n_workers > 1:
+        with closing(_parallel(jobs, n_workers, reporter)) as results:
+            for beats in results:
+                done += 1
+                yield beats
+    for cache, _, tdf in jobs[done:]:
+        yield compute(tdf, cache.settings)
+
+
+def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter,
+         parallel: bool = True) -> None:
     """Compute what each cache is missing for its tracks, saving each movie as it completes.
 
     A cancelled run keeps the tracks it finished.
     """
-    import joblib
-
     jobs = []
     for cache, tracks in movies:
         jobs += [(cache, digest, tdf) for digest, tdf in cache.missing(tracks)]
@@ -202,20 +241,16 @@ def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter) -
         return
     n_frames = sum(len(tdf) for *_, tdf in jobs)
     reporter.stage("beat series (frames)", n_frames)
-    # The default backend does not import the caller's main module in its workers, so scripts
-    # and notebooks need no guard.
-    results = joblib.Parallel(
-        n_jobs=_workers(len(jobs), n_frames), return_as="generator", max_nbytes=None,
-    )(joblib.delayed(compute)(tdf, cache.settings) for cache, _, tdf in jobs)
+    n_workers = _workers(len(jobs), n_frames) if parallel else 1
     current = jobs[0][0]
     try:
-        for (cache, digest, tdf), beats in zip(jobs, results):
-            if cache is not current:
-                current.save()
-                current = cache
-            cache.add(digest, beats)
-            reporter.advance(len(tdf))
-            reporter.raise_if_cancelled()
+        with closing(_results(jobs, n_workers, reporter)) as results:
+            for (cache, digest, tdf), beats in zip(jobs, results):
+                if cache is not current:
+                    current.save()
+                    current = cache
+                cache.add(digest, beats)
+                reporter.advance(len(tdf))
+                reporter.raise_if_cancelled()
     finally:
-        results.close()
         current.save()

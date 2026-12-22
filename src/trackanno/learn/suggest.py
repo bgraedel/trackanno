@@ -598,8 +598,11 @@ def train_group(
 
 
 def train(cfg: Config, rebuild_features: bool = False, verbose: bool = True,
-          reporter=None) -> dict:
-    """Fit every category group and save the models, report and CV predictions."""
+          reporter=None, parallel: bool = True) -> dict:
+    """Fit every category group and save the models, report and CV predictions.
+
+    ``parallel=False`` builds missing features in this process.
+    """
     import joblib
 
     from ..progress import NullReporter
@@ -609,7 +612,7 @@ def train(cfg: Config, rebuild_features: bool = False, verbose: bool = True,
     features = None if rebuild_features else cached_clip_features(cfg)
     if features is None:
         features = build_clip_features(cfg, verbose=verbose, reporter=reporter,
-                                       reuse_beats=not rebuild_features)
+                                       reuse_beats=not rebuild_features, parallel=parallel)
     else:
         reporter.log(f"clip features unchanged, reusing {CLIP_FEATURES_FILE}")
     if not cfg.paths.csv.exists():

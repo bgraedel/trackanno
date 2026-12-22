@@ -1116,7 +1116,8 @@ class AnnotationWidget(QWidget):
                 cfg = copy(live)
                 cfg.paths = copy(live.paths)
                 cfg.paths.csv = snapshot
-                train(cfg, verbose=False)
+                # One process leaves the other cores to playback and ends with the window.
+                train(cfg, verbose=False, parallel=False)
                 built = Suggester(live, labels_csv=snapshot)
                 built.warm()
                 self.suggester_built.emit(built, generation)

@@ -80,6 +80,12 @@ def test_only_the_beat_settings_and_the_tracks_invalidate(cfg, computed) -> None
     st = path.stat()
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
     build_clip_features(cfg, verbose=False)
+    assert not computed, "a copied project keeps its series"
+
+    tracks = pd.read_parquet(path)
+    tracks["kp_x_3"] += 0.5
+    tracks.to_parquet(path, index=False)
+    build_clip_features(cfg, verbose=False)
     assert computed
 
 
@@ -102,6 +108,36 @@ def test_several_processes_give_the_same_table(cfg, monkeypatch) -> None:
     several = build_clip_features(cfg, verbose=False, reuse_beats=False)
     # A worker's single BLAS thread rounds the last bits differently.
     pd.testing.assert_frame_equal(several, serial, rtol=1e-9, atol=1e-12)
+
+
+def test_failed_workers_leave_the_rest_to_this_process(cfg, computed, monkeypatch) -> None:
+    import joblib
+    from joblib.externals.loky.process_executor import TerminatedWorkerError
+
+    expected = build_clip_features(cfg, verbose=False)
+    n_tracks = len(computed)
+    computed.clear()
+
+    def dying(self, tasks):
+        func, args, kwargs = next(iter(tasks))
+        yield func(*args, **kwargs)
+        raise TerminatedWorkerError("killed")
+
+    monkeypatch.setattr(joblib.Parallel, "__call__", dying)
+    monkeypatch.setattr(beatcache, "_workers", lambda n_tracks, n_frames: 2)
+    _same(build_clip_features(cfg, verbose=False, reuse_beats=False), expected)
+    assert len(computed) == n_tracks, "each track once"
+    assert not beatcache._POOL_LOCK.locked()
+
+
+def test_waiting_for_the_pool_can_be_cancelled(cfg, monkeypatch) -> None:
+    class Stopped(NullReporter):
+        def cancelled(self) -> bool:
+            return True
+
+    monkeypatch.setattr(beatcache, "_workers", lambda n_tracks, n_frames: 2)
+    with beatcache._POOL_LOCK, pytest.raises(Cancelled):
+        build_clip_features(cfg, verbose=False, reporter=Stopped())
 
 
 def test_a_cancelled_build_keeps_the_finished_tracks(cfg, computed) -> None:
