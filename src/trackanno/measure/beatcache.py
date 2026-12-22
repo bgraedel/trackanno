@@ -13,23 +13,27 @@ import os
 import threading
 from concurrent.futures import BrokenExecutor
 from contextlib import closing
+from itertools import groupby
 from pathlib import Path
 from typing import Iterable, Iterator, NamedTuple
 
 import numpy as np
 import pandas as pd
 
-from ..annotate.clips import TRACKS_FILE
+from ..annotate.clips import TRACKS_FILE, StagedWrite
 from ..config import Config
 from ..video.movies import pixel_size_um
 from . import instantaneous, wavespectra
-from .clipfeatures import FEATURE_VERSION, SPECTRAL_HOP
+from .clipfeatures import SPECTRAL_HOP
 
 __all__ = ["BEATS_FILE", "Beats", "BeatCache", "BeatSettings", "compute", "fill"]
 
 BEATS_FILE = "beats.npz"
+# Bump with clipfeatures.FEATURE_VERSION when a wave_* or inst_* series changes.
+BEATS_VERSION = 1
 # Below this many frames one process finishes before the workers have started.
 PARALLEL_MIN_FRAMES = 5_000
+FRAMES_PER_WORKER = 2_000
 MAX_WORKERS = 32
 # joblib has one pool per process: cancelling a run would stop another thread's workers.
 _POOL_LOCK = threading.Lock()
@@ -74,7 +78,7 @@ def compute(tdf: pd.DataFrame, s: BeatSettings) -> Beats:
 
 
 class BeatCache:
-    """One movie's :class:`Beats`, read from ``beats.npz`` and computed where it has none.
+    """One movie's :class:`Beats`, read from ``beats.npz`` and added by :func:`fill`.
 
     ``movie`` is the ``movie`` entry of the movie's ``cache.json``. ``reuse=False`` ignores what
     is on disk; ``write=False`` leaves the disk alone.
@@ -97,7 +101,7 @@ class BeatCache:
     def _state_key(self, tracks_path: Path) -> str:
         # The content, not the modification time: that changes when work/ is copied.
         digest = hashlib.blake2b(tracks_path.read_bytes(), digest_size=16).hexdigest()
-        return json.dumps([FEATURE_VERSION, self.settings, digest])
+        return json.dumps([BEATS_VERSION, self.settings, digest])
 
     def _digest(self, tdf: pd.DataFrame) -> str:
         values = tdf[self._columns].to_numpy(dtype=np.float64)
@@ -115,8 +119,6 @@ class BeatCache:
         return self._entries
 
     def _read(self) -> dict[str, Beats]:
-        if not self.path.exists():
-            return {}
         with np.load(self.path, allow_pickle=False) as z:
             if str(z["key"]) != self._key:
                 return {}
@@ -124,12 +126,11 @@ class BeatCache:
             parts = []
             for name, columns in (("wave", wavespectra.SERIES_COLUMNS),
                                   ("inst", instantaneous.SERIES_COLUMNS)):
-                ends = np.cumsum(z[f"{name}_rows"])
-                frames, values = z[f"{name}_frames"], z[f"{name}_values"]
+                cuts = np.cumsum(z[f"{name}_rows"])[:-1]
                 parts.append([
-                    pd.DataFrame(values[b - n:b], columns=list(columns),
-                                 index=pd.Index(frames[b - n:b], name="frame"))
-                    for n, b in zip(z[f"{name}_rows"], ends)])
+                    pd.DataFrame(values, columns=list(columns), index=pd.Index(frames, name="frame"))
+                    for frames, values in zip(np.split(z[f"{name}_frames"], cuts),
+                                              np.split(z[f"{name}_values"], cuts))])
         self._saved = True
         return {str(d): Beats(w, i) for d, w, i in zip(digests, *parts)}
 
@@ -144,7 +145,7 @@ class BeatCache:
                 [t.index.to_numpy(dtype=np.int64) for t in tables])
             arrays[f"{name}_values"] = np.concatenate(
                 [t.to_numpy(dtype=np.float64) for t in tables])
-        staged = self.path.with_name(f"{BEATS_FILE}.{os.getpid()}.part")
+        staged = self.path.with_name(f"{BEATS_FILE}.{os.getpid()}{StagedWrite.SUFFIX}")
         try:
             with open(staged, "wb") as f:
                 np.savez(f, **arrays)
@@ -177,11 +178,8 @@ class BeatCache:
         self._saved = False
 
     def get(self, tdf: pd.DataFrame) -> Beats | None:
-        """The series of one frame-sorted track, or None in a project without keypoints."""
-        if not self.enabled:
-            return None
-        found = self._load().get(self._digest(tdf))
-        return found if found is not None else compute(tdf, self.settings)
+        """The entry of one frame-sorted track, or None without one."""
+        return self._load().get(self._digest(tdf)) if self.enabled else None
 
 
 def _workers(n_tracks: int, n_frames: int) -> int:
@@ -190,39 +188,32 @@ def _workers(n_tracks: int, n_frames: int) -> int:
 
     if n_frames < PARALLEL_MIN_FRAMES:
         return 1
-    return max(1, min(joblib.cpu_count() - 1, n_tracks, MAX_WORKERS))
-
-
-def _parallel(jobs: list[tuple], n_workers: int, reporter) -> Iterator[Beats]:
-    """Each job's series in order from worker processes, ending early if the workers fail."""
-    import joblib
-
-    while not _POOL_LOCK.acquire(timeout=0.2):
-        reporter.raise_if_cancelled()
-    try:
-        # The default backend does not import the caller's main module in its workers, so scripts
-        # and notebooks need no guard.
-        results = joblib.Parallel(n_jobs=n_workers, return_as="generator", max_nbytes=None)(
-            joblib.delayed(compute)(tdf, cache.settings) for cache, _, tdf in jobs)
-        try:
-            yield from results
-        finally:
-            results.close()
-    except (BrokenExecutor, OSError) as exc:
-        reporter.log(f"worker processes failed ({type(exc).__name__}); continuing in one process",
-                     "warning")
-    finally:
-        _POOL_LOCK.release()
+    return max(1, min(joblib.cpu_count() - 1, n_tracks, n_frames // FRAMES_PER_WORKER,
+                      MAX_WORKERS))
 
 
 def _results(jobs: list[tuple], n_workers: int, reporter) -> Iterator[Beats]:
-    """Each job's series in order, in this process where the workers give none."""
+    """Each job's series in order: from worker processes, and from this one if they fail."""
+    import joblib
+
     done = 0
     if n_workers > 1:
-        with closing(_parallel(jobs, n_workers, reporter)) as results:
-            for beats in results:
-                done += 1
-                yield beats
+        while not _POOL_LOCK.acquire(timeout=0.2):
+            reporter.raise_if_cancelled()
+        try:
+            # The default backend does not import the caller's main module in its workers, so
+            # scripts and notebooks need no guard.
+            results = joblib.Parallel(n_jobs=n_workers, return_as="generator", max_nbytes=None)(
+                joblib.delayed(compute)(tdf, cache.settings) for cache, _, tdf in jobs)
+            with closing(results):
+                for beats in results:
+                    done += 1
+                    yield beats
+        except (BrokenExecutor, OSError) as exc:
+            reporter.log(f"worker processes failed ({type(exc).__name__}); "
+                         "continuing in one process", "warning")
+        finally:
+            _POOL_LOCK.release()
     for cache, _, tdf in jobs[done:]:
         yield compute(tdf, cache.settings)
 
@@ -242,15 +233,12 @@ def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter,
     n_frames = sum(len(tdf) for *_, tdf in jobs)
     reporter.stage("beat series (frames)", n_frames)
     n_workers = _workers(len(jobs), n_frames) if parallel else 1
-    current = jobs[0][0]
-    try:
-        with closing(_results(jobs, n_workers, reporter)) as results:
-            for (cache, digest, tdf), beats in zip(jobs, results):
-                if cache is not current:
-                    current.save()
-                    current = cache
-                cache.add(digest, beats)
-                reporter.advance(len(tdf))
-                reporter.raise_if_cancelled()
-    finally:
-        current.save()
+    with closing(_results(jobs, n_workers, reporter)) as results:
+        for cache, done in groupby(zip(jobs, results), key=lambda pair: pair[0][0]):
+            try:
+                for (_, digest, tdf), beats in done:
+                    cache.add(digest, beats)
+                    reporter.advance(len(tdf))
+                    reporter.raise_if_cancelled()
+            finally:
+                cache.save()

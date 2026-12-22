@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Sequence
+from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
 
-from ..annotate.clips import MANIFEST_FILE, TRACKS_FILE
+from ..annotate.clips import HEADER_FILE, MANIFEST_FILE, TRACKS_FILE
 from ..config import FIXED_SETTINGS, Config
 from ..video.movies import pixel_size_um
 from . import embeddings as emb
@@ -195,9 +195,9 @@ def movie_codes(cfg: Config, movie_dir: Path, tracks: pd.DataFrame, embeddings: 
     }
 
 
-def tracks_with_clips(manifest: pd.DataFrame, tracks: pd.DataFrame) -> Iterator[pd.DataFrame]:
-    """The frame-sorted rows of each track that has a clip."""
-    kept = tracks[tracks["track_id"].isin(manifest["track_id"])]
+def sorted_tracks(tracks: pd.DataFrame, track_ids: Iterable[int]) -> Iterator[pd.DataFrame]:
+    """The frame-sorted rows of each track in ``track_ids``."""
+    kept = tracks[tracks["track_id"].isin(list(track_ids))]
     for _, tdf in kept.groupby("track_id", sort=False):
         yield tdf.sort_values("frame")
 
@@ -242,11 +242,11 @@ def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
     }, reporter)
     inputs = {spec.name: (spec, bases[spec.name]) for spec in specs}
 
-    movies = {m: json.loads((work / m / "cache.json").read_text())["movie"]
+    movies = {m: json.loads((work / m / HEADER_FILE).read_text(encoding="utf-8"))["movie"]
               for m in tracks_by_movie}
     caches = {m: beatcache.BeatCache(cfg, work / m, movie, reuse=reuse_beats, write=write)
               for m, movie in movies.items()}
-    beatcache.fill(((caches[m], tracks_with_clips(man, tracks_by_movie[m]))
+    beatcache.fill(((caches[m], sorted_tracks(tracks_by_movie[m], man["track_id"]))
                     for m, man in manifest.groupby("movie_id", sort=True)), reporter, parallel)
 
     rows: list[dict] = []
@@ -402,7 +402,8 @@ def cached_clip_features(cfg: Config) -> pd.DataFrame | None:
     return features
 
 
-# Bump whenever a feature's meaning changes, not only when columns change.
+# Bump whenever a feature's meaning changes, not only when columns change. A change to a wave_*
+# or inst_* series also needs beatcache.BEATS_VERSION.
 FEATURE_VERSION = 21
 
 # Carried in the table, never fed to a model.

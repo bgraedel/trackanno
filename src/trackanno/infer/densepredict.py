@@ -14,7 +14,8 @@ import pandas as pd
 
 from ..measure import beatcache, embeddings as emb
 from ..measure.clipfeatures import (
-    CLIP_FEATURES_FILE, FEATURE_VERSION, movie_codes, window_features,
+    CLIP_FEATURES_FILE, FEATURE_VERSION, movie_codes, sorted_tracks,
+    window_features,
 )
 from ..annotate.clips import (
     HEADER_FILE, TRACKS_FILE, StagedWrite, border_flags,
@@ -222,8 +223,7 @@ def build_dense_features(
         f"{stride} over {len(plans)} movie(s)"
     )
     beatcache.fill(
-        ((cache, (tdf.sort_values("frame") for t, tdf in tracks.groupby("track_id", sort=False)
-                  if int(t) in windows))
+        ((cache, sorted_tracks(tracks, windows))
          for _, tracks, _, _, windows, _, cache in plans), reporter)
     reporter.stage("dense clip features", total)
     rows: list[dict] = []

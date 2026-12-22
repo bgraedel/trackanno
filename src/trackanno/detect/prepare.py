@@ -765,11 +765,11 @@ def _save_beats(cfg: Config, out_dir: Path, movie: MovieSource, manifest: pd.Dat
     if manifest.empty or not cfg.is_pose:
         return
     from ..measure import beatcache
-    from ..measure.clipfeatures import tracks_with_clips
+    from ..measure.clipfeatures import sorted_tracks
 
     try:
         cache = beatcache.BeatCache(cfg, out_dir, movie.describe())
-        beatcache.fill([(cache, tracks_with_clips(manifest, tracks))], reporter)
+        beatcache.fill([(cache, sorted_tracks(tracks, manifest["track_id"]))], reporter)
     except Cancelled:
         raise
     except Exception as exc:                             # noqa: BLE001

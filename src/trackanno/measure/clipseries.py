@@ -10,6 +10,7 @@ import pandas as pd
 from ..config import Config
 from . import instantaneous as inst
 from . import trackseries as ts
+from .beatcache import BeatSettings
 from .clipfeatures import available_groups, group_of
 
 __all__ = ["Curve", "ClipSeries", "SPECTROGRAM_COLUMNS", "series_source", "same_scale",
@@ -139,9 +140,7 @@ class ClipSeries:
         n = self.cfg.n_keypoints
         if not self.cfg.is_pose or f"kp_x_{n - 1}" not in rows.columns:
             raise ValueError("no keypoints in tracks.parquet")
-        if self.cfg.centerline.enabled and not self.um_per_px:
-            raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
-                             "nd2.pixel_size_um")
+        BeatSettings.of(self.cfg, self.fps, self.um_per_px)      # needs a centerline's pixel size
         return rows
 
     def _beats(self, track_id: int) -> pd.DataFrame:
