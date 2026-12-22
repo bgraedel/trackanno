@@ -1132,7 +1132,7 @@ class AnnotationWidget(QWidget):
     # ---------------------------------------------------------- kymograph -- #
     def _kymo_cutoff_px(self, meta) -> float | None:
         """A centerline's smoothing distance in cache pixels, or None for keypoints."""
-        if not self.cfg.centerline.enabled or meta is None:
+        if not self.cfg.is_centerline or meta is None:
             return None
         from ..measure.instantaneous import SMOOTHING_UM
 

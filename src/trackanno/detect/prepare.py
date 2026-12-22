@@ -567,7 +567,7 @@ def detect_movie(
         )
 
     # Loaded first: a checkpoint that cannot run fails before the tracking, not after it.
-    traced = cfg.detection.task == "centerline"
+    traced = cfg.is_centerline
     centerline = _centerline_model(detector, cfg, reporter) if traced else None
     cells: list[dict] | None = [] if traced else None
     tracks, feats, normalizer = run_tracking(

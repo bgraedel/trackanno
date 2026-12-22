@@ -161,7 +161,7 @@ def test_predict_measures_a_centerline_project(cfg) -> None:
     """Both tables need the pixel size of a centerline and give its values."""
     from trackanno.infer.densepredict import build_dense_features
 
-    cfg.centerline.enabled = True
+    cfg.detection.task = "centerline"
     cfg.tiff.pixel_size_um = 0.3
     cfg.tracking.border_margin_px = 0                    # the same frames in both
     clips = build_clip_features(cfg, verbose=False).set_index("clip_id")
@@ -193,15 +193,16 @@ def test_an_error_while_making_the_tasks_is_raised() -> None:
 
 
 def _pid(_: int) -> int:
-    import os
-
     return os.getpid()
 
 
 def test_worker_processes_are_kept_between_runs() -> None:
-    """Pools are started once, not once per movie."""
-    from trackanno.measure import workers
+    """Pools are started once, not once per movie, also when nothing is read past the last result."""
+    def pids() -> set[int]:
+        results = workers.run(_pid, ((i,) for i in range(40)), 2, NullReporter())
+        out = {next(results) for _ in range(40)}
+        results.close()
+        return out
 
-    first = set(workers.run(_pid, ((i,) for i in range(40)), 2, NullReporter()))
-    again = set(workers.run(_pid, ((i,) for i in range(40)), 2, NullReporter()))
-    assert again & first
+    assert os.getpid() not in (first := pids())
+    assert pids() & first

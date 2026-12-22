@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -180,33 +180,45 @@ def _load_bases(cfg: Config, reporter) -> dict:
 # --------------------------------------------------------------------------- #
 # the table
 # --------------------------------------------------------------------------- #
-def _track_tasks(cfg: Config, plans: list[tuple]) -> Iterator[tuple]:
+class _Plan(NamedTuple):
+    """One movie's windows and what measures them."""
+
+    movie_dir: Path
+    tracks: pd.DataFrame
+    codes: dict
+    movie: dict
+    windows: dict
+    border_frames: dict
+    cache: beatcache.BeatCache
+
+
+def _track_tasks(cfg: Config, plans: list[_Plan]) -> Iterator[tuple]:
     """The ``window_features`` arguments of every planned track, as build_clip_features gives
     them, in the order :func:`_dense_rows` reads the results."""
-    for _, tracks, codes, header, windows, _, cache in plans:
-        fps = float(header["movie"]["fps"])
-        um_per_px = pixel_size_um(cfg, header["movie"])
-        for tdf in sorted_tracks(tracks, windows):
-            yield (tdf, cfg, fps, windows[int(tdf["track_id"].iloc[0])],
-                   {n: c[tdf.index.to_numpy()] for n, c in codes.items()},
-                   um_per_px, cache.get(tdf))
-        cache.release()
+    for p in plans:
+        fps = float(p.movie["fps"])
+        um_per_px = pixel_size_um(cfg, p.movie)
+        for tdf in sorted_tracks(p.tracks, p.windows):
+            yield (tdf, cfg, fps, p.windows[int(tdf["track_id"].iloc[0])],
+                   {n: c[tdf.index.to_numpy()] for n, c in p.codes.items()},
+                   um_per_px, p.cache.get(tdf))
+        p.cache.release()
 
 
-def _dense_rows(cfg: Config, plans: list[tuple], measured: Iterator[list[dict]],
+def _dense_rows(cfg: Config, plans: list[_Plan], measured: Iterator[list[dict]],
                 min_present: int, reporter) -> tuple[list[dict], int, int]:
     """The table's rows, and the detected frames any window and a featurised one reach."""
     rows: list[dict] = []
     # Distinct detected frames reached by any window, and by a featurised one.
     covered = usable = 0
-    for d, tracks, _, _, windows, border_frames, _ in plans:
-        movie_id = d.name
-        for tdf in sorted_tracks(tracks, windows):
+    for p in plans:
+        movie_id = p.movie_dir.name
+        for tdf in sorted_tracks(p.tracks, p.windows):
             track_id = int(tdf["track_id"].iloc[0])
             frames = tdf["frame"].to_numpy(dtype=np.int64)
             reached = np.zeros(frames.size, dtype=bool)
             featurised = np.zeros(frames.size, dtype=bool)
-            for (f_start, f_end), features in zip(windows[track_id], next(measured)):
+            for (f_start, f_end), features in zip(p.windows[track_id], next(measured)):
                 reporter.raise_if_cancelled()
                 reporter.advance()
                 sel = (frames >= f_start) & (frames < f_end)
@@ -221,7 +233,7 @@ def _dense_rows(cfg: Config, plans: list[tuple], measured: Iterator[list[dict]],
                     "n_present": n_present,
                     "skip_reason": "",
                 }
-                n_border = _n_border(border_frames.get(track_id), f_start, f_end)
+                n_border = _n_border(p.border_frames.get(track_id), f_start, f_end)
                 if too_much_border(n_border, n_present, cfg):
                     entry["skip_reason"] = (
                         f"{n_border} of {n_border + n_present} detection(s) in "
@@ -244,7 +256,6 @@ def _dense_rows(cfg: Config, plans: list[tuple], measured: Iterator[list[dict]],
                 rows.append(entry)
             covered += int(reached.sum())
             usable += int(featurised.sum())
-    next(measured, None)        # read to their end, the results leave the workers for the next run
     return rows, covered, usable
 
 
@@ -274,7 +285,8 @@ def build_dense_features(
     if embeddings is None:
         embeddings = _load_bases(cfg, reporter)
 
-    plans, total = [], 0
+    plans: list[_Plan] = []
+    total = 0
     for d in movie_dirs:
         tracks = pd.read_parquet(d / TRACKS_FILE).reset_index(drop=True)
         header = json.loads((d / HEADER_FILE).read_text(encoding="utf-8"))
@@ -286,17 +298,16 @@ def build_dense_features(
         )
         total += sum(len(spans) for spans in windows.values())
         cache = beatcache.BeatCache(cfg, d, header["movie"])
-        plans.append((d, tracks, codes, header, windows, border_frames, cache))
+        plans.append(_Plan(d, tracks, codes, header["movie"], windows, border_frames, cache))
 
     reporter.log(
         f"planning {total} dense window(s) of {length} frame(s) at stride "
         f"{stride} over {len(plans)} movie(s)"
     )
     beatcache.fill(
-        ((cache, sorted_tracks(tracks, windows))
-         for _, tracks, _, _, windows, _, cache in plans), reporter)
+        ((p.cache, sorted_tracks(p.tracks, p.windows)) for p in plans), reporter)
     reporter.stage("dense clip features", total)
-    n_workers = workers.count(sum(len(windows) for *_, windows, _, _ in plans), total)
+    n_workers = workers.count(sum(len(p.windows) for p in plans), total)
     with closing(workers.run(window_features, _track_tasks(cfg, plans), n_workers,
                              reporter)) as measured:
         rows, covered, usable = _dense_rows(cfg, plans, measured, min_present, reporter)

@@ -59,7 +59,7 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
           "start": 1.0}),
     ]),
     ("Detection", "How animals are found in each frame.", [
-        ("detection.task", "task", "task", {}),
+        ("detection.task", "choice", "task", {}),
         ("centerline.checkpoint", "file", "centerline checkpoint",
          {"filter": "Checkpoints (*.ckpt);;All files (*)"}),
         ("detection.device", "choice", "compute device",
@@ -282,17 +282,13 @@ class ConfigForm(QScrollArea):
             widget = QComboBox()
             widget.addItems(_options(dotted, extra))
             widget.setEditable(not meta.get("choices"))
+            if dotted == "detection.task":
+                widget.currentTextChanged.connect(self._paint_task)
             widget.currentTextChanged.connect(self.changed)
             return widget
         if kind == "tristate":
             widget = QComboBox()
             widget.addItems(list(TRISTATE))
-            widget.currentTextChanged.connect(self.changed)
-            return widget
-        if kind == "task":
-            widget = QComboBox()
-            widget.addItems(_options(dotted, extra))
-            widget.currentTextChanged.connect(self._paint_task)
             widget.currentTextChanged.connect(self.changed)
             return widget
         if kind == "int":
@@ -347,7 +343,7 @@ class ConfigForm(QScrollArea):
         try:
             if kind == "bool":
                 widget.setChecked(bool(value))
-            elif kind in ("choice", "task"):
+            elif kind == "choice":
                 widget.setCurrentText(str(value))
             elif kind == "tristate":
                 widget.setCurrentText(next((t for t, v in TRISTATE.items() if v == value), "auto"))
@@ -472,7 +468,7 @@ class ConfigForm(QScrollArea):
             kind = self._kinds[dotted]
             if kind == "bool":
                 out[dotted] = bool(widget.isChecked())
-            elif kind in ("choice", "task"):
+            elif kind == "choice":
                 out[dotted] = widget.currentText().strip()
             elif kind == "tristate":
                 out[dotted] = TRISTATE[widget.currentText()]

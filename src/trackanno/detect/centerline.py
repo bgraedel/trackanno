@@ -11,13 +11,16 @@ places the Head.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from ..config import _resolve
 from ..progress import NullReporter, Reporter
+from ..video.readahead import ReadAhead
 from .tiling import Detections
 
 __all__ = ["CenterlineModel", "refine_tracks", "assign_parts", "split_parts",
@@ -34,11 +37,6 @@ DEDUP_CONTAIN = 0.9
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], np.float32)
 GREY_MEAN, GREY_STD = float(IMAGENET_MEAN.mean()), float(IMAGENET_STD.mean())
-
-
-def _resolve(cfg, value: str) -> Path:
-    p = Path(str(value).replace("\\", "/"))
-    return p if p.is_absolute() or str(p).startswith("//") else (cfg.path.parent / p).resolve()
 
 
 def check_part_classes(names: dict, needed_by: str, path) -> None:
@@ -84,7 +82,7 @@ def assign_parts(xyxy: np.ndarray, cls: np.ndarray, conf: np.ndarray, names: dic
     A part inside several animals goes to the one holding most of its area; per animal the
     most confident part wins."""
     ids = {v: k for k, v in names.items()}
-    cells = [{"box": xyxy[i].tolist(), "conf": float(conf[i]), "body": None, "flag": None,
+    cells = [{"box": xyxy[i].tolist(), "body": None, "flag": None,
               "body_conf": 0.0, "flag_conf": 0.0}
              for i in range(len(cls)) if cls[i] == ids["animal"]]
     for kind, key in (("body", "body"), ("flagellum", "flag")):
@@ -145,7 +143,7 @@ class CenterlineModel:
         self.reporter = reporter or NullReporter()
         section = cfg.centerline
         self.crop = crop_transform
-        ckpt_path = _resolve(cfg, section.checkpoint)
+        ckpt_path = _resolve(cfg.path.parent, section.checkpoint)
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"centerline.checkpoint not found: {ckpt_path}")
 
@@ -281,11 +279,12 @@ def refine_tracks(
     frame_hw = (movie.height, movie.width)
     grey: dict[int, np.ndarray] = {}
 
-    def plane(i: int) -> np.ndarray:
-        i = min(max(i, 0), last)
-        if i not in grey:
-            grey[i] = normalizer.to_rgb_u8(movie.frame(i), i)[..., 0].astype(np.float32) / 255.0
-        return grey[i]
+    def load(i: int) -> np.ndarray:
+        return normalizer.to_rgb_u8(movie.frame(i), i)[..., 0].astype(np.float32) / 255.0
+
+    def planes_of(t: int) -> list[int]:
+        """The frames of the stack at ``t``; past an end of the movie its last frame repeats."""
+        return [min(max(int(t) + k * stride, 0), last) for k in model.offsets]
 
     frames = tracks["frame"].to_numpy()
     ids = tracks["track_id"].to_numpy()
@@ -294,33 +293,39 @@ def refine_tracks(
     reach = model.reach * stride
     n_hinted = 0
 
-    for t in reporter.track(sorted(rows_at), f"{movie.id}  centerline", len(rows_at)):
-        rows = rows_at[t]
-        planes_f = [plane(int(t) + k * stride) for k in model.offsets]
-        xs, fits = [], []
-        for r in rows:
-            found = cells[r]
-            n_hinted += found["body"] is not None
-            cell = _Cell(int(ids[r]), found["box"], found["body"], found["flag"])
-            past = [history.get((cell.track_id, int(t) - lag * stride)) for lag in model.lags]
-            x, fit = model.inputs(cell, planes_f, frame_hw, past)
-            xs.append(x)
-            fits.append(fit)
-        points, vis, heads = model.predict(xs, dt)
-        for j, r in enumerate(rows):
-            back = model.crop.invert_affine(fits[j].M)
-            curve = model.crop.transform_points(points[j], back)
-            out[r, HEAD, :2] = model.crop.transform_points(heads[j][None], back)[0]
-            out[r, HEAD, 2] = 1.0
-            history[(int(ids[r]), int(t))] = curve
-            out[r, 1:, :2] = curve
-            out[r, 1:, 2] = vis[j]
+    needed = sorted({i for t in rows_at for i in planes_of(t)})
+    with closing(iter(ReadAhead(needed, load))) as planes:
+        for t in reporter.track(sorted(rows_at), f"{movie.id}  centerline", len(rows_at)):
+            rows = rows_at[t]
+            wanted = planes_of(t)
+            while max(wanted) not in grey:
+                i, frame = next(planes)
+                grey[i] = frame
+            planes_f = [grey[i] for i in wanted]
+            xs, fits = [], []
+            for r in rows:
+                found = cells[r]
+                n_hinted += found["body"] is not None
+                cell = _Cell(int(ids[r]), found["box"], found["body"], found["flag"])
+                past = [history.get((cell.track_id, int(t) - lag * stride)) for lag in model.lags]
+                x, fit = model.inputs(cell, planes_f, frame_hw, past)
+                xs.append(x)
+                fits.append(fit)
+            points, vis, heads = model.predict(xs, dt)
+            for j, r in enumerate(rows):
+                back = model.crop.invert_affine(fits[j].M)
+                curve = model.crop.transform_points(points[j], back)
+                out[r, HEAD, :2] = model.crop.transform_points(heads[j][None], back)[0]
+                out[r, HEAD, 2] = 1.0
+                history[(int(ids[r]), int(t))] = curve
+                out[r, 1:, :2] = curve
+                out[r, 1:, 2] = vis[j]
 
-        # Frames and curves no later prediction reads.
-        for i in [i for i in grey if i < t - reach]:
-            del grey[i]
-        for key in [k for k in history if k[1] < t - reach]:
-            del history[key]
+            # Frames and curves no later prediction reads.
+            for i in [i for i in grey if i < t - reach]:
+                del grey[i]
+            for key in [k for k in history if k[1] < t - reach]:
+                del history[key]
 
     reporter.log(f"{movie.id}: centerline on {len(tracks)} boxes, "
                  f"{n_hinted / len(tracks):.0%} with a body box")

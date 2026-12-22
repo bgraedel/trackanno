@@ -32,10 +32,13 @@ def run(func: Callable, tasks: Iterable[tuple], n_workers: int, reporter) -> Ite
     """``func(*task)`` per task in order: from worker processes, and from this one if they fail.
 
     ``tasks`` is read as the workers take them, possibly from another thread. Close the generator
-    to stop early; read to its end, it leaves the processes running for the next call.
+    to stop early; otherwise the processes stay for the next call.
     """
     tasks = iter(tasks)
     sent: deque[tuple] = deque()                 # given to the workers, no result yet
+    # The latest result is held back, so joblib has finished before the caller has the last one:
+    # closing it earlier would stop the processes.
+    held: list = []
     if n_workers > 1:
         import joblib
 
@@ -70,7 +73,9 @@ def run(func: Callable, tasks: Iterable[tuple], n_workers: int, reporter) -> Ite
             with closing(results):
                 for result in results:
                     sent.popleft()
-                    yield result
+                    if held:
+                        yield held.pop()
+                    held.append(result)
         except (BrokenExecutor, OSError) as exc:
             reporter.log(f"worker processes failed ({type(exc).__name__}); "
                          "continuing in one process", "warning")
@@ -79,6 +84,7 @@ def run(func: Callable, tasks: Iterable[tuple], n_workers: int, reporter) -> Ite
             _POOL_LOCK.release()
         with reading:                            # a task being read is in ``sent`` after this
             pass
+        yield from held
         if failed:
             raise failed[0]
     while sent:

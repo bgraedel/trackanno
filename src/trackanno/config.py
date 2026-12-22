@@ -6,7 +6,7 @@ import copy
 import hashlib
 import re
 import warnings
-from dataclasses import MISSING, InitVar, dataclass, field
+from dataclasses import MISSING, dataclass, field
 from dataclasses import fields as dataclasses_fields
 from pathlib import Path
 from typing import Any, Callable, ClassVar
@@ -104,6 +104,9 @@ _REMOVED_KEYS = {
     "predict.self_transition": "Viterbi decoding was removed; use predict.min_bout_frames",
     "spectral.flow_frames": "the wave_flow columns were removed; inst_flow gives the direction",
 }
+
+# Values of detection.task whose tracks carry keypoints.
+KEYPOINT_TASKS = ("pose", "centerline")
 
 # Settings of the retired route through a pose model. The template used to write them into
 # every project, so they are dropped without a warning; load_config refuses enabled: true.
@@ -547,11 +550,6 @@ class Centerline(_Section):
     hint_conf: float = knob(0.3, "Minimum confidence of the body and flagellum boxes.",
                             min=0.0, max=1.0)
     batch: int = knob(16, "Crops per forward pass.", min=1)
-    # Whether the keypoints are a centerline. Set from detection.task, not a setting.
-    enabled: InitVar[bool] = False
-
-    def __post_init__(self, enabled: bool) -> None:
-        self.enabled = enabled
 
 
 @dataclass
@@ -1095,7 +1093,11 @@ class Config:
     @property
     def is_pose(self) -> bool:
         """Whether the tracks carry keypoints, from a pose model or a centerline."""
-        return self.detection.task in ("pose", "centerline")
+        return self.detection.task in KEYPOINT_TASKS
+
+    @property
+    def is_centerline(self) -> bool:
+        return self.detection.task == "centerline"
 
     @property
     def n_keypoints(self) -> int:
@@ -1171,7 +1173,6 @@ def load_config(path: str | Path | None = None) -> Config:
     if cfg.detection.task == "centerline":
         if not cfg.centerline.checkpoint.strip():
             raise ConfigError("detection.task centerline needs centerline.checkpoint")
-        cfg.centerline.enabled = True
     elif old is not None and _same(old, True):
         raise ConfigError(
             "centerline.enabled with a pose model was removed; set detection.task to centerline, "

@@ -219,8 +219,7 @@ def test_a_fixed_set_of_values_is_never_free_text(app) -> None:
         dotted = f"{section}.{key}"
         choices = meta_for(dotted).get("choices")
         if choices:
-            assert kind == ("task" if dotted == "detection.task" else "choice"), (
-                f"{dotted} is a combo: {kind}")
+            assert kind == "choice", f"{dotted} is a combo: {kind}"
             assert _options(dotted, extra) == [str(c) for c in choices], (
                 f"{dotted} offers the schema's choices")
             offered = [form._widgets[dotted].itemText(i)
@@ -256,7 +255,8 @@ def test_no_combo_offers_a_value_the_loader_refuses(app, root: Path) -> None:
         dotted = f"{section}.{key}"
         for option in _options(dotted, extra):
             path.write_text(base, encoding="utf-8")
-            write_config(path, {dotted: option})        # raises on a refused value
+            needs = {"centerline.checkpoint": "a.ckpt"} if option == "centerline" else {}
+            write_config(path, {dotted: option, **needs})  # raises on a refused value
             offered += 1
     path.write_text(base, encoding="utf-8")
     assert offered >= 15, (

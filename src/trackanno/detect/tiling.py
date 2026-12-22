@@ -463,7 +463,7 @@ class TiledDetector:
         model_kpts = int(model_kpts[0]) if model_kpts else None
 
         # Task centerline: the detector also finds the body and flagellum of each animal.
-        self.finds_parts = cfg.detection.task == "centerline"
+        self.finds_parts = cfg.is_centerline
         if self.finds_parts:
             from .centerline import check_part_classes
 
@@ -521,7 +521,7 @@ class TiledDetector:
     def _predict_kwargs(self, imgsz: int) -> dict:
         d = self.cfg.detection
         conf = d.conf
-        if d.task == "centerline":    # split_parts applies each class's own threshold
+        if self.cfg.is_centerline:    # split_parts applies each class's own threshold
             conf = min(conf, self.cfg.centerline.hint_conf)
         kwargs = dict(
             imgsz=imgsz, conf=conf, iou=NMS_IOU, max_det=MAX_DET,

@@ -223,7 +223,7 @@ def test_the_centerline_task_needs_only_its_checkpoint(root: Path) -> None:
     cfg.path.write_text(set_values(base, {"detection.task": "centerline",
                                           "centerline.checkpoint": "a.ckpt"}), encoding="utf-8")
     cfg = load_config(cfg.path)
-    assert cfg.is_pose and cfg.centerline.enabled and not cfg.needs_keypoints
+    assert cfg.is_pose and cfg.is_centerline and not cfg.needs_keypoints
 
 
 def test_the_retired_pose_route_is_refused_with_the_way_out(root: Path) -> None:
@@ -236,7 +236,7 @@ def test_the_retired_pose_route_is_refused_with_the_way_out(root: Path) -> None:
     cfg.path.write_text(base, encoding="utf-8")
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # what the old template wrote is no reason to warn
-        assert not load_config(cfg.path).centerline.enabled
+        assert not load_config(cfg.path).is_centerline
     cfg.path.write_text(base.replace("enabled: false\n  hint", "enabled: true\n  hint"),
                         encoding="utf-8")
     with pytest.raises(ConfigError, match="detection.task to centerline"):

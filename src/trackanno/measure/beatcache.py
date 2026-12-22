@@ -50,7 +50,7 @@ class BeatSettings(NamedTuple):
 
     @classmethod
     def of(cls, cfg: Config, fps: float, um_per_px: float | None) -> BeatSettings:
-        dense = bool(cfg.centerline.enabled)
+        dense = cfg.is_centerline
         if dense and not um_per_px:
             raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
                              "nd2.pixel_size_um")
@@ -190,7 +190,6 @@ def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter,
     reporter.stage("beat series (frames)", n_frames)
     n_workers = workers.count(len(jobs), n_frames) if parallel else 1
     tasks = ((tdf, cache.settings) for cache, _, tdf in jobs)
-    # results first in zip: read to their end, they leave the worker processes for the next run.
     with closing(workers.run(compute, tasks, n_workers, reporter)) as results:
         for cache, done in groupby(zip(results, jobs), key=lambda pair: pair[1][0]):
             try:

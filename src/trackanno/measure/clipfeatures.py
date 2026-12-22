@@ -153,7 +153,7 @@ def window_features(
     if cfg.is_pose:
         settings = beatcache.BeatSettings.of(cfg, fps, um_per_px)
         spectra, beats = track_beats or beatcache.compute(tdf, settings)
-    um_per_px = um_per_px if cfg.centerline.enabled else None
+    um_per_px = um_per_px if cfg.is_centerline else None
     series = trackseries.build_series(tdf, cfg, fps, lo, hi - lo, um_per_px=um_per_px)
 
     waves = wavespectra.WindowSource(spectra) if spectra is not None else None
@@ -365,7 +365,7 @@ def feature_cache_key(cfg: Config) -> str:
         "clips": {k: v for k, v in _plain(cfg.clips).items() if k not in ("storage", "crf")},
         "spectral": [_plain(cfg.spectral), SPECTRAL_HOP],
         "fixed": {k: v for k, v in FIXED_SETTINGS.items() if k.startswith("clips.")},
-        "pose": [bool(cfg.is_pose), int(cfg.n_keypoints), bool(cfg.centerline.enabled),
+        "pose": [bool(cfg.is_pose), int(cfg.n_keypoints), cfg.is_centerline,
                  cfg.tiff.pixel_size_um, cfg.nd2.pixel_size_um],
         "detector_features": bool(cfg.features.enabled),
         "suggest": {

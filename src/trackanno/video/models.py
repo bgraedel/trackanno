@@ -506,7 +506,7 @@ def apply_manifest(config_path, entry: ModelEntry, digest: str = "") -> list[str
     # Report an unsupported task instead of writing it.
     if entry.task and not entry.runnable:
         told.append(f"NOT applied: {entry.unsupported_reason}")
-    elif entry.task == "detect" and before.detection.task == "centerline":
+    elif entry.task == "detect" and before.is_centerline:
         pass  # a centerline project runs a detector
     elif entry.task and before.detection.task != entry.task:
         updates["detection.task"] = entry.task

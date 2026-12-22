@@ -11,7 +11,7 @@ from qtpy.QtWidgets import (
     QMessageBox, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from ...config import ConfigError
+from ...config import KEYPOINT_TASKS, ConfigError
 from ...detect.centerline import PART_CLASSES
 from ...project import (
     _exists, write_config,
@@ -564,7 +564,7 @@ is left untouched.</p>
 
         # Check keypoints only if the task about to be written has them.
         shown = {**self.form.current(), **self.advanced.current()}
-        is_pose = str(shown.get("detection.task", "")) in ("pose", "centerline")
+        is_pose = str(shown.get("detection.task", "")) in KEYPOINT_TASKS
         if is_pose:
             problems = self.keypoints.problems()
             if problems:

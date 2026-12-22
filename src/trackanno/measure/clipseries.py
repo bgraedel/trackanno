@@ -120,7 +120,7 @@ class ClipSeries:
                  um_per_px: float | None = None):
         self.cfg = cfg
         self.fps = float(fps)
-        self.um_per_px = um_per_px if cfg.centerline.enabled else None
+        self.um_per_px = um_per_px if cfg.is_centerline else None
         self._tracks = {int(t): rows.sort_values("frame")
                         for t, rows in tracks.groupby("track_id", sort=False)}
         self._track: int | None = None
