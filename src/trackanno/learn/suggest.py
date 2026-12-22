@@ -608,7 +608,8 @@ def train(cfg: Config, rebuild_features: bool = False, verbose: bool = True,
     work = cfg.paths.work_dir
     features = None if rebuild_features else cached_clip_features(cfg)
     if features is None:
-        features = build_clip_features(cfg, verbose=verbose, reporter=reporter)
+        features = build_clip_features(cfg, verbose=verbose, reporter=reporter,
+                                       reuse_beats=not rebuild_features)
     else:
         reporter.log(f"clip features unchanged, reusing {CLIP_FEATURES_FILE}")
     if not cfg.paths.csv.exists():

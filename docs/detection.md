@@ -52,6 +52,7 @@ In `work/<movie_id>/`:
 | `clips.dat` | cropped pixels, uncompressed `uint8` memmap |
 | `clips.h264`, `clip_offsets.npy`, `clip_storage.json` | the same pixels as H.264 video, instead of `clips.dat` ([Clip storage](#clip-storage)) |
 | `cache.json` | cache header, with the raw intensities of 0 and 255 |
+| `beats.npz` | beat series of the tracks, so training and `predict` need not compute them |
 | `prepare_done.json` | clip-stage marker; re-running skips finished movies |
 
 By default the cache is uncompressed so a clip loads with one contiguous read. Keep
@@ -170,7 +171,7 @@ Security rules, since loading a checkpoint runs code:
 | stage | writes | needs |
 |---|---|---|
 | `--stage detect` | `norm.json`, `tracks.parquet`, `instance_features.npy`, `detect_done.json` | the model, a GPU |
-| `--stage clips` | `clips.dat` (or the h264 files), `clips.parquet`, `clip_boxes.arrow`, `cache.json`, `prepare_done.json` | the movie |
+| `--stage clips` | `clips.dat` (or the h264 files), `clips.parquet`, `clip_boxes.arrow`, `cache.json`, `prepare_done.json`, `beats.npz` | the movie |
 
 Only the first group has to travel.
 

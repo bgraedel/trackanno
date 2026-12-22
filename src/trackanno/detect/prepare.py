@@ -736,6 +736,7 @@ def cut_movie(
         "seconds": round(time.time() - started, 1),
     }
     _write_json(out_dir / DONE_FILE, info)
+    _save_beats(cfg, out_dir, movie, manifest, tracks, reporter)
 
     if specs:
         mb = pixel_bytes / 1e6
@@ -756,6 +757,24 @@ def cut_movie(
             "warning",
         )
     return info
+
+
+def _save_beats(cfg: Config, out_dir: Path, movie: MovieSource, manifest: pd.DataFrame,
+                tracks: pd.DataFrame, reporter: Reporter) -> None:
+    """Compute the beat series training will read. A failure is logged and the clips stand."""
+    if manifest.empty or not cfg.is_pose:
+        return
+    from ..measure import beatcache
+    from ..measure.clipfeatures import tracks_with_clips
+
+    try:
+        cache = beatcache.BeatCache(cfg, out_dir, movie.describe())
+        beatcache.fill([(cache, tracks_with_clips(manifest, tracks))], reporter)
+    except Cancelled:
+        raise
+    except Exception as exc:                             # noqa: BLE001
+        reporter.log(f"{movie.id}: beat series not saved, training computes them "
+                     f"({type(exc).__name__}: {exc})", "warning")
 
 
 # --------------------------------------------------------------------------- #

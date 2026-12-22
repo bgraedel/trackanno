@@ -380,8 +380,11 @@ def _spatial_amplitudes(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 
     The largest spread along 64 directions, within 0.03% of the largest pairwise distance.
     """
-    proj = (x[:, :, None] * np.cos(_DIRECTIONS) + y[:, :, None] * np.sin(_DIRECTIONS))
-    return (proj.max(axis=0) - proj.min(axis=0)).max(axis=1) / 2.0
+    widest = np.zeros(x.shape[1])
+    for c, s in zip(np.cos(_DIRECTIONS), np.sin(_DIRECTIONS)):
+        proj = x * c + y * s
+        np.maximum(widest, proj.max(axis=0) - proj.min(axis=0), out=widest)
+    return widest / 2.0
 
 
 def _phase_line(phase: np.ndarray, s: np.ndarray) -> tuple[float, float]:
@@ -402,28 +405,28 @@ def _xy_fit_error(x, y, xr, yr, s, t) -> float:
     norm = np.sqrt(x ** 2 + y ** 2).sum(axis=1)
     norm = np.where(norm > 0, norm, 1.0)
     w = _trapz_weights(s)
+    # |R(theta) r - p|^2 = |r|^2 + |p|^2 - 2 cos(theta) r.p - 2 sin(theta) r x p
+    squares = x ** 2 + y ** 2 + xr ** 2 + yr ** 2
+    dot, cross = 2.0 * (x * xr + y * yr), 2.0 * (y * xr - x * yr)
 
     def score(theta):
-        c, sn = np.cos(theta)[:, None], np.sin(theta)[:, None]
-        xt, yt = c * xr - sn * yr, sn * xr + c * yr
-        return np.sqrt((xt - x) ** 2 + (yt - y) ** 2) @ w / norm
+        d = squares - np.cos(theta)[:, None] * dot - np.sin(theta)[:, None] * cross
+        return np.sqrt(np.maximum(d, 0.0, out=d), out=d) @ w / norm
 
     # fminunc from 0 ends in the minimum downhill of no rotation: walk the grid from 0 to it,
-    # then refine it by golden section.
+    # then refine it by golden section. A frame keeps the direction of its first step.
     grid = np.arange(-np.pi, np.pi + 1e-9, _ROTATION_STEP)
     here = np.full(x.shape[0], int(np.argmin(np.abs(grid))))
     f_here = score(grid[here])
-    for _ in range(grid.size):
-        left = np.maximum(here - 1, 0)
-        right = np.minimum(here + 1, grid.size - 1)
-        f_left, f_right = score(grid[left]), score(grid[right])
-        down_left, down_right = f_left < f_here, f_right < f_here
-        to_left = down_left & ~(down_right & (f_right < f_left))
-        to_right = down_right & ~to_left
-        if not (to_left | to_right).any():
-            break
-        here = np.where(to_left, left, np.where(to_right, right, here))
-        f_here = np.where(to_left, f_left, np.where(to_right, f_right, f_here))
+    f_left, f_right = score(grid[here - 1]), score(grid[here + 1])
+    step = np.where((f_left < f_here) & (f_left <= f_right), -1,
+                    np.where(f_right < f_here, 1, 0))
+    while step.any():
+        ahead = np.clip(here + step, 0, grid.size - 1)
+        f_ahead = score(grid[ahead])
+        step = np.where(f_ahead < f_here, step, 0)
+        here = np.where(step != 0, ahead, here)
+        f_here = np.where(step != 0, f_ahead, f_here)
     a, b = grid[here] - _ROTATION_STEP, grid[here] + _ROTATION_STEP
     g = (np.sqrt(5.0) - 1.0) / 2.0
     c1, c2 = b - g * (b - a), a + g * (b - a)
@@ -431,8 +434,10 @@ def _xy_fit_error(x, y, xr, yr, s, t) -> float:
     for _ in range(25):
         left = f1 < f2
         b, a = np.where(left, c2, b), np.where(left, a, c1)
+        # One of the two inner points is the last step's other one.
         c1, c2 = b - g * (b - a), a + g * (b - a)
-        f1, f2 = score(c1), score(c2)
+        f_new = score(np.where(left, c1, c2))
+        f1, f2 = np.where(left, f_new, f2), np.where(left, f1, f_new)
     theta = 0.5 * (a + b)
     c, sn = np.cos(theta)[:, None], np.sin(theta)[:, None]
     xt, yt = c * xr - sn * yr, sn * xr + c * yr

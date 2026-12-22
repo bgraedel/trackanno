@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import warnings
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
@@ -14,6 +14,9 @@ from ..annotate.clips import MANIFEST_FILE, TRACKS_FILE
 from ..config import FIXED_SETTINGS, Config
 from ..video.movies import pixel_size_um
 from . import embeddings as emb
+
+if TYPE_CHECKING:
+    from .beatcache import Beats
 
 # Frames between spectral estimates.
 SPECTRAL_HOP = FIXED_SETTINGS["spectral.hop"]
@@ -131,34 +134,27 @@ def context_names() -> list[str]:
 def window_features(
     tdf: pd.DataFrame, cfg: Config, fps: float, windows: Sequence[tuple[int, int]],
     codes: dict[str, np.ndarray] | None = None, um_per_px: float | None = None,
+    track_beats: Beats | None = None,
 ) -> list[dict]:
     """Feature rows for several (possibly overlapping) windows of one frame-sorted track.
 
     ``codes`` maps an embedding name to PCA codes row-aligned with ``tdf``; ``um_per_px`` is
-    needed when the keypoints are a centerline.
+    needed when the keypoints are a centerline. ``track_beats`` is the track's entry of a
+    :class:`beatcache.BeatCache`, computed here when not given.
     """
-    from . import instantaneous, trackseries, wavespectra
+    from . import beatcache, instantaneous, trackseries, wavespectra
 
     frames = tdf["frame"].to_numpy(dtype=int)
     first, last = int(frames.min()), int(frames.max()) + 1
     n_context = int(cfg.suggest.context_frames)
     lo = min(int(frames.min()), min(int(w[0]) for w in windows))
     hi = max(int(frames.max()) + 1, max(int(w[1]) for w in windows))
-    if cfg.is_pose and cfg.centerline.enabled and not um_per_px:
-        raise ValueError("a centerline project needs the pixel size: set tiff.pixel_size_um or "
-                         "nd2.pixel_size_um")
-    um_per_px = um_per_px if cfg.centerline.enabled else None
-    series = trackseries.build_series(tdf, cfg, fps, lo, hi - lo, um_per_px=um_per_px)
-
     spectra = beats = None
     if cfg.is_pose:
-        spectra = wavespectra.track_spectral_series(
-            tdf, cfg.n_keypoints, fps,
-            window=cfg.spectral.window, hop=SPECTRAL_HOP,
-            # A centerline has no traced body: frames are judged on the flagellum alone.
-            whole_trace=not cfg.centerline.enabled, um_per_px=um_per_px,
-        )
-        beats = instantaneous.track_beat_series(tdf, cfg.n_keypoints, fps, um_per_px=um_per_px)
+        settings = beatcache.BeatSettings.of(cfg, fps, um_per_px)
+        spectra, beats = track_beats or beatcache.compute(tdf, settings)
+    um_per_px = um_per_px if cfg.centerline.enabled else None
+    series = trackseries.build_series(tdf, cfg, fps, lo, hi - lo, um_per_px=um_per_px)
 
     waves = wavespectra.WindowSource(spectra) if spectra is not None else None
 
@@ -199,9 +195,20 @@ def movie_codes(cfg: Config, movie_dir: Path, tracks: pd.DataFrame, embeddings: 
     }
 
 
+def tracks_with_clips(manifest: pd.DataFrame, tracks: pd.DataFrame) -> Iterator[pd.DataFrame]:
+    """The frame-sorted rows of each track that has a clip."""
+    kept = tracks[tracks["track_id"].isin(manifest["track_id"])]
+    for _, tdf in kept.groupby("track_id", sort=False):
+        yield tdf.sort_values("frame")
+
+
 def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
-                        write: bool = True) -> pd.DataFrame:
-    """One feature row per clip over every prepared movie; ``write`` saves table and bases."""
+                        write: bool = True, reuse_beats: bool = True) -> pd.DataFrame:
+    """One feature row per clip over every prepared movie; ``write`` saves table, bases and beats.
+
+    ``reuse_beats=False`` computes the beat series again instead of reading ``beats.npz``.
+    """
+    from . import beatcache
     from ..progress import NullReporter
 
     reporter = reporter or NullReporter()
@@ -233,12 +240,19 @@ def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
     }, reporter)
     inputs = {spec.name: (spec, bases[spec.name]) for spec in specs}
 
+    movies = {m: json.loads((work / m / "cache.json").read_text())["movie"]
+              for m in tracks_by_movie}
+    caches = {m: beatcache.BeatCache(cfg, work / m, movie, reuse=reuse_beats, write=write)
+              for m, movie in movies.items()}
+    beatcache.fill(((caches[m], tracks_with_clips(man, tracks_by_movie[m]))
+                    for m, man in manifest.groupby("movie_id", sort=True)), reporter)
+
     rows: list[dict] = []
     reporter.stage("clip features", len(manifest))
     for movie_id, man in manifest.groupby("movie_id", sort=True):
         tracks = tracks_by_movie[movie_id]
         codes = movie_codes(cfg, work / movie_id, tracks, inputs)
-        movie = json.loads((work / movie_id / "cache.json").read_text())["movie"]
+        movie, cache = movies[movie_id], caches[movie_id]
         fps = float(movie["fps"])
         um_per_px = pixel_size_um(cfg, movie)
         by_track = {t: df for t, df in tracks.groupby("track_id", sort=False)}
@@ -258,7 +272,8 @@ def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
             rows_idx = tdf.index.to_numpy()
             windows = [(int(s.f_start), int(s.f_end)) for s in specs]
             measured = window_features(
-                tdf, cfg, fps, windows, {n: c[rows_idx] for n, c in codes.items()}, um_per_px)
+                tdf, cfg, fps, windows, {n: c[rows_idx] for n, c in codes.items()}, um_per_px,
+                cache.get(tdf))
 
             for spec, features in zip(specs, measured):
                 reporter.advance()
@@ -272,6 +287,7 @@ def build_clip_features(cfg: Config, verbose: bool = True, reporter=None,
                 }
                 entry.update(features)
                 rows.append(entry)
+        cache.release()
 
     out = pd.DataFrame(rows)
     if out.empty:

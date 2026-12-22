@@ -18,6 +18,11 @@ Outputs in `work/`: `suggest_model.joblib`, `suggest_report.json`,
 `cv_predictions.parquet`, `clip_features.parquet` (reused until its inputs
 change, keyed by `clip_features.key`) and `embedding_pca.joblib`.
 
+The beat series behind the `waveform` and `beat` groups are computed per track over
+all but one CPU core and kept in `work/<movie_id>/beats.npz`. They are computed again
+when the tracks, the frame rate or `spectral.window` change, not when the clips do.
+`LOKY_MAX_CPU_COUNT` lowers the number of cores; `--rebuild-features` ignores the file.
+
 ## Model
 
 **CatBoost** (`suggest.model: catboost`, default) with balanced class weights;

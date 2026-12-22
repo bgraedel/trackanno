@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ..measure import embeddings as emb
+from ..measure import beatcache, embeddings as emb
 from ..measure.clipfeatures import (
     CLIP_FEATURES_FILE, FEATURE_VERSION, movie_codes, window_features,
 )
@@ -21,6 +21,7 @@ from ..annotate.clips import (
     clip_id_for, too_much_border,
 )
 from ..config import Config
+from ..video.movies import pixel_size_um
 
 __all__ = [
     "DENSE_FEATURES_FILE", "DENSE_META_COLUMNS", "window_length",
@@ -213,19 +214,25 @@ def build_dense_features(
             tracks, _movie_frames(header["movie"]["n_frames"], tracks), length, stride
         )
         total += sum(len(spans) for spans in windows.values())
-        plans.append((d, tracks, codes, header, windows, border_frames))
+        cache = beatcache.BeatCache(cfg, d, header["movie"])
+        plans.append((d, tracks, codes, header, windows, border_frames, cache))
 
     reporter.log(
         f"planning {total} dense window(s) of {length} frame(s) at stride "
         f"{stride} over {len(plans)} movie(s)"
     )
+    beatcache.fill(
+        ((cache, (tdf.sort_values("frame") for t, tdf in tracks.groupby("track_id", sort=False)
+                  if int(t) in windows))
+         for _, tracks, _, _, windows, _, cache in plans), reporter)
     reporter.stage("dense clip features", total)
     rows: list[dict] = []
     # Distinct detected frames reached by any window, and by a featurised one.
     covered = usable = 0
-    for d, tracks, codes, header, windows, border_frames in plans:
+    for d, tracks, codes, header, windows, border_frames, cache in plans:
         movie_id = d.name
         fps = float(header["movie"]["fps"])
+        um_per_px = pixel_size_um(cfg, header["movie"])
         by_track = {int(t): df for t, df in tracks.groupby("track_id", sort=False)}
 
         for track_id in sorted(windows):
@@ -235,7 +242,8 @@ def build_dense_features(
             spans = windows[track_id]
             measured = window_features(
                 tdf, cfg, fps, spans,
-                {n: c[tdf.index.to_numpy()] for n, c in codes.items()})
+                {n: c[tdf.index.to_numpy()] for n, c in codes.items()},
+                um_per_px, cache.get(tdf))
             reached = np.zeros(frames.size, dtype=bool)
             featurised = np.zeros(frames.size, dtype=bool)
             for (f_start, f_end), features in zip(spans, measured):
@@ -276,6 +284,7 @@ def build_dense_features(
                 rows.append(entry)
             covered += int(reached.sum())
             usable += int(featurised.sum())
+        cache.release()
 
     out = pd.DataFrame(rows)
     if not out.empty:
