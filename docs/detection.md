@@ -208,42 +208,40 @@ order** wires 0-1, 1-2, and so on. `edges` affect display only.
 
 ## Centerline model
 
-A centerline checkpoint can replace the pose flagellum. After tracking, each
-tracked box is cropped as the model was trained: a stack of frames around it,
-body and flagellum hint boxes from a 3-class detector (animal, body,
-flagellum), and the model's own curves from earlier frames of the same track.
-The output overwrites the keypoint columns: node 0 keeps the pose Head, nodes 1
-onwards are the model's own points from Base to Tip (129 for the current
-checkpoints), and each node's confidence is the model's visibility there.
-`keypoints.nodes` is filled in with Head, Base, C1, ..., Tip on the first run.
+With `detection.task: centerline` a second model traces the whole flagellum of
+every tracked cell. It needs two files:
 
 ```yaml
+paths:
+  model: path/to/detect3.pt          # detector with animal, body and flagellum classes
 detection:
-  task: pose                 # the pose model still tracks and gives the Head
-tiff:
-  pixel_size_um: 0.325       # the beat smoothing is in um; ND2 records it
+  task: centerline
 centerline:
-  enabled: true
-  checkpoint: path/to/last.ckpt
-  hint_model: path/to/detect3.pt
-  code: path/to/centerline_regression          # unless the package is installed
+  checkpoint: path/to/v22_e3.ckpt    # v21 or later
+tiff:
+  pixel_size_um: 0.325               # the beat smoothing is in um; ND2 records it
 ```
 
-In the GUI it is a third choice of the task on the Configure page, `pose +
-centerline`, beside `pose` and `detect`; it is saved as the YAML above. Choosing
-it shows both models under it, and the Keypoints tab then
-shows the names the model writes instead of reading the pose model. It needs `timm`
-(`trackanno[centerline]`). Every frame runs the hint detector plus one model
-pass per box, so detection takes much longer. The hint detector is tiled like
-the pose model: `centerline.hint_tile` native pixels per tile (640, the detect3
-training tiles), seen at `centerline.hint_imgsz`, with `tiling.overlap` and
-`tiling.merge_iou`; tiles are merged per class, so an animal box never
-suppresses its own body. Sent whole (`hint_tile: 0`), a frame is shrunk to
-`hint_imgsz`: 0.27x for a 2400 px 20x frame, where a third of the boxes found
-no hint cell. For a movie well above 100 fps, set `centerline.stack_stride`
-so the stack spans the time window the model was trained on. To compare with
-the pose chain, prepare the same movies in two projects, one with the setting
-on and one with it off.
+On the Configure page, pick the detector and the task `centerline`; the
+checkpoint field appears under it. Picking a detector with these three classes
+offers the task.
+
+The detector finds the animals, which are tracked, and in the same pass the body
+and flagellum of each. Every tracked box is then cropped as the model was
+trained: a stack of frames around it, the body and flagellum boxes as hints
+(`centerline.hint_conf` is their minimum confidence), and the model's own curves
+from earlier frames of the same track. The result is the keypoint columns: node 0
+is the Head, nodes 1 onwards run from Base to Tip (129 for the current
+checkpoints), and each node's confidence is the model's visibility there; the
+Head has none, so its confidence is 1. `keypoints.nodes` is filled in with Head,
+Base, C1, ..., Tip on the first run. One model pass per box makes this much slower
+than detection alone. `centerline.stack_stride` is the number of frames between
+the stack's planes, for a movie far above the frame rates the model was trained on.
+
+The network code is bundled. Checkpoints before v21, which do not place the Head,
+and the temporal v24 models are refused. Projects from before this task existed
+(`detection.task: pose` with `centerline.enabled: true`) do not load until they
+are switched to the three settings above; their movies then need detecting again.
 
 The beat per frame (`inst_*`) smooths a centerline over 2 um rather than over
 one keypoint segment, so every cell is smoothed alike whatever its length or

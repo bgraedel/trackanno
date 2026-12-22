@@ -89,7 +89,7 @@ Four tabs:
   length, clip length and the detected frames a clip needs, stride, window mode,
   crop follow and padding, playback fps, annotator.
 * **Labels**: the category button editor.
-* **Keypoints**: the pose keypoint table (`detection.task: pose` only).
+* **Keypoints**: the pose keypoint table (`detection.task` `pose` or `centerline`).
 * **Advanced**: the other form fields, for example confidence, tiling, tracker,
   border margin, crop size, intensity mapping, auto-advance, the feature groups and
   context frames, the classifier's settings (model, device, iterations, depth,

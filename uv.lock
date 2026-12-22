@@ -4350,6 +4350,7 @@ dependencies = [
     { name = "tifffile", version = "2025.5.10", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
     { name = "tifffile", version = "2026.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*' or (extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
     { name = "tifffile", version = "2026.7.14", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
+    { name = "timm" },
     { name = "torch", version = "2.11.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "extra == 'extra-9-trackanno-cuda'" },
     { name = "torch", version = "2.13.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and python_full_version < '3.13' and sys_platform == 'emscripten' and extra != 'extra-9-trackanno-cpu' and extra != 'extra-9-trackanno-cuda') or (python_full_version >= '3.11' and python_full_version < '3.13' and sys_platform == 'win32' and extra != 'extra-9-trackanno-cpu' and extra != 'extra-9-trackanno-cuda') or (sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda') or (sys_platform == 'emscripten' and extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda') or (sys_platform == 'win32' and extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
     { name = "torch", version = "2.14.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'darwin' and extra == 'extra-9-trackanno-cpu') or (extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
@@ -4365,9 +4366,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-centerline = [
-    { name = "timm" },
-]
 cpu = [
     { name = "torch", version = "2.14.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'darwin' and extra == 'extra-9-trackanno-cpu') or (extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
     { name = "torch", version = "2.14.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform != 'darwin' and extra == 'extra-9-trackanno-cpu') or (extra == 'extra-9-trackanno-cpu' and extra == 'extra-9-trackanno-cuda')" },
@@ -4403,7 +4401,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.4" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "tifffile", specifier = ">=2024.1.30" },
-    { name = "timm", marker = "extra == 'centerline'", specifier = ">=1.0.15" },
+    { name = "timm", specifier = ">=1.0.15" },
     { name = "torch", specifier = ">=2.2" },
     { name = "torch", marker = "sys_platform == 'win32' and extra == 'cuda'", specifier = ">=2.2", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "trackanno", extra = "cuda" } },
     { name = "torch", marker = "extra == 'cpu'", specifier = ">=2.2", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "trackanno", extra = "cpu" } },
@@ -4413,7 +4411,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.66" },
     { name = "ultralytics", specifier = ">=8.4" },
 ]
-provides-extras = ["cuda", "cpu", "centerline"]
+provides-extras = ["cuda", "cpu"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]

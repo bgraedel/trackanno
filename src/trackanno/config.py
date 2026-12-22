@@ -6,7 +6,7 @@ import copy
 import hashlib
 import re
 import warnings
-from dataclasses import MISSING, dataclass, field
+from dataclasses import MISSING, InitVar, dataclass, field
 from dataclasses import fields as dataclasses_fields
 from pathlib import Path
 from typing import Any, Callable, ClassVar
@@ -105,6 +105,13 @@ _REMOVED_KEYS = {
     "spectral.flow_frames": "the wave_flow columns were removed; inst_flow gives the direction",
 }
 
+# Settings of the retired route through a pose model. The template used to write them into
+# every project, so they are dropped without a warning; load_config refuses enabled: true.
+_RETIRED_KEYS = frozenset({
+    "centerline.enabled", "centerline.hint_model", "centerline.hint_tile",
+    "centerline.hint_imgsz", "centerline.code",
+})
+
 # Removed values of current settings, and their replacement.
 REMOVED_VALUES: dict[str, dict[str, str]] = {
     "normalize.mode": {"smooth": "per_frame", "none": "fixed"},
@@ -147,6 +154,8 @@ def _migrate_key(dotted: str, value) -> bool:
     if dotted in VIEW_SETTINGS:
         _warn(f"{dotted} is now a per-user view setting in the annotation window; "
               "ignoring it here")
+        return True
+    if dotted in _RETIRED_KEYS:
         return True
     if dotted in _REMOVED_KEYS:
         _warn(f"ignoring {dotted}: {_REMOVED_KEYS[dotted]}")
@@ -448,8 +457,9 @@ class Normalize(_Section):
 class Detection(_Section):
     NAME: ClassVar[str] = "detection"
 
-    task: str = knob("detect", "pose if the model predicts keypoints, detect for boxes only.",
-                     choices=("pose", "detect"))
+    task: str = knob("detect", "centerline traces the whole flagellum, pose reads the model's "
+                     "keypoints, detect gives boxes only.",
+                     choices=("centerline", "pose", "detect"))
     conf: float = knob(0.25, "Minimum detection confidence.", min=0.0, max=1.0)
     device: str = knob("auto", "auto, cpu, mps, or a CUDA index such as 0.")
     batch: int = knob(8, "Tiles per forward pass on a GPU; lower it if the GPU runs out of memory.",
@@ -527,22 +537,21 @@ class Keypoints(_Section):
 
 @dataclass
 class Centerline(_Section):
-    """A centerline model that replaces the pose flagellum after tracking."""
+    """The model that traces the Head and flagellum of every tracked cell
+    (``detection.task: centerline``)."""
 
     NAME: ClassVar[str] = "centerline"
 
-    enabled: bool = knob(False, "Replace the pose flagellum with the centerline model's curve.")
     checkpoint: str = knob("", "Centerline checkpoint (.ckpt).")
-    hint_model: str = knob("", "YOLO weights with animal, body and flagellum classes.")
-    code: str = knob("", "The centerline repository, if the package is not installed.")
-    stack_stride: int = knob(1, "Frames between stack planes; 2 for a movie at about 200 fps.",
-                             min=1)
-    hint_conf: float = knob(0.3, "Minimum confidence of the hint boxes.", min=0.0, max=1.0)
-    hint_tile: int = knob(640, "Native pixels per hint-detector tile; 0 sends the whole frame.",
-                          min=0)
-    hint_imgsz: int = knob(640, "Resolution the hint detector sees each tile (or the frame) at.",
-                           min=32)
+    stack_stride: int = knob(1, "Frames between stack planes.", min=1)
+    hint_conf: float = knob(0.3, "Minimum confidence of the body and flagellum boxes.",
+                            min=0.0, max=1.0)
     batch: int = knob(16, "Crops per forward pass.", min=1)
+    # Whether the keypoints are a centerline. Set from detection.task, not a setting.
+    enabled: InitVar[bool] = False
+
+    def __post_init__(self, enabled: bool) -> None:
+        self.enabled = enabled
 
 
 @dataclass
@@ -1085,7 +1094,8 @@ class Config:
 
     @property
     def is_pose(self) -> bool:
-        return self.detection.task == "pose"
+        """Whether the tracks carry keypoints, from a pose model or a centerline."""
+        return self.detection.task in ("pose", "centerline")
 
     @property
     def n_keypoints(self) -> int:
@@ -1094,7 +1104,7 @@ class Config:
     @property
     def needs_keypoints(self) -> bool:
         """``task: pose`` with no keypoint names; the checkpoint supplies the count."""
-        return self.is_pose and not self.keypoints.nodes
+        return self.detection.task == "pose" and not self.keypoints.nodes
 
     def movie_dir(self, movie_id: str) -> Path:
         return self.paths.work_dir / movie_id
@@ -1157,13 +1167,16 @@ def load_config(path: str | Path | None = None) -> Config:
         _warn("detector embeddings are now opt-in; add suggest.embeddings "
               "[{name: det, source: detector}] and emb_det to feature_groups to use them")
 
-    if cfg.centerline.enabled:
-        if not cfg.is_pose:
-            raise ConfigError("centerline.enabled needs detection.task pose; the Head comes "
-                              "from the pose model")
-        for key in ("checkpoint", "hint_model"):
-            if not getattr(cfg.centerline, key).strip():
-                raise ConfigError(f"centerline.enabled needs centerline.{key}")
+    old = _section(data, "centerline").get("enabled")
+    if cfg.detection.task == "centerline":
+        if not cfg.centerline.checkpoint.strip():
+            raise ConfigError("detection.task centerline needs centerline.checkpoint")
+        cfg.centerline.enabled = True
+    elif old is not None and _same(old, True):
+        raise ConfigError(
+            "centerline.enabled with a pose model was removed; set detection.task to centerline, "
+            "paths.model to a detector with animal, body and flagellum classes, and "
+            "centerline.checkpoint to a v21 or later checkpoint")
 
     stride = cfg.predict.resolved_stride(cfg.clips)
     if stride > int(cfg.clips.frames):

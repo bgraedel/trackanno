@@ -12,6 +12,7 @@ from qtpy.QtWidgets import (
 )
 
 from ...config import ConfigError
+from ...detect.centerline import PART_CLASSES
 from ...project import (
     _exists, write_config,
 )
@@ -112,7 +113,7 @@ class ConfigPage(Page):
         self.tabs.addTab(self.advanced, "Advanced")
         self.tabs.setTabToolTip(0, "Paths and clip length.")
         self.tabs.setTabToolTip(1, "The label buttons used while annotating.")
-        self.tabs.setTabToolTip(2, "Keypoint names, used only when the task is 'pose'.")
+        self.tabs.setTabToolTip(2, "Keypoint names, for the tasks 'pose' and 'centerline'.")
         self.tabs.setTabToolTip(3, "Detector, tracker, cropping and model settings.")
         tabs = self.tabs
         self.KEYPOINT_TAB = 2
@@ -339,11 +340,11 @@ is left untouched.</p>
         )
 
     def _centerline_on(self) -> bool:
-        """Whether the task is pose + centerline."""
+        """Whether the keypoints are a centerline."""
         return self.form.centerline_on()
 
     def _paint_centerline(self) -> None:
-        """With a centerline, the keypoints are its output, not the pose model's."""
+        """With a centerline, the keypoints are its output, not the detector's."""
         on = self._centerline_on()
         self.keypoints.read_button.setEnabled(not on and not self.bg_running("keypoints"))
         if on:
@@ -355,12 +356,14 @@ is left untouched.</p>
         """Show the checkpoint's task and keypoint count where the form differs."""
         offer: dict = {}
         task_widget = self.form._widgets.get("detection.task")
-        # pose + centerline runs a pose model, so a pose checkpoint matches it.
+        # A detector that also finds the parts is for a centerline.
         task_now = self.form.current().get("detection.task", "") if task_widget else ""
         model_task = info.get("task")
+        if model_task == "detect" and set(PART_CLASSES) <= set(info.get("classes") or []):
+            model_task = "centerline"
         count = info.get("n_keypoints") or 0
         name = info.get("name", "the model")
-        if (model_task in ("pose", "detect") and task_widget is not None
+        if (model_task in ("centerline", "pose", "detect") and task_widget is not None
                 and task_now != model_task):
             offer["task"] = model_task
         pose = offer.get("task", task_now) == "pose"
@@ -559,9 +562,9 @@ is left untouched.</p>
         updates = {**self.form.values(), **self.advanced.values(), **self._extra}
         categories = self.categories.values()
 
-        # Check keypoints only if the task about to be written is pose.
+        # Check keypoints only if the task about to be written has them.
         shown = {**self.form.current(), **self.advanced.current()}
-        is_pose = str(shown.get("detection.task", "")) == "pose"
+        is_pose = str(shown.get("detection.task", "")) in ("pose", "centerline")
         if is_pose:
             problems = self.keypoints.problems()
             if problems:
