@@ -244,6 +244,7 @@ def _dense_rows(cfg: Config, plans: list[tuple], measured: Iterator[list[dict]],
                 rows.append(entry)
             covered += int(reached.sum())
             usable += int(featurised.sum())
+    next(measured, None)        # read to their end, the results leave the workers for the next run
     return rows, covered, usable
 
 

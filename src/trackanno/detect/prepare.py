@@ -341,6 +341,9 @@ def _changed(cfg: Config, was: dict, now: dict) -> list[str]:
     for key in set(was) - set(now):
         if key in FIXED_SETTINGS and was[key] != _plain(FIXED_SETTINGS[key]):
             changed.append(key)
+    # Tracks of the retired route hold a centerline, whatever the task is now.
+    if was.get("centerline.enabled") is True:
+        changed.append("centerline.enabled")
     return sorted(changed)
 
 

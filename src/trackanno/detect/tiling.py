@@ -520,8 +520,11 @@ class TiledDetector:
     # -- inference ---------------------------------------------------------- #
     def _predict_kwargs(self, imgsz: int) -> dict:
         d = self.cfg.detection
+        conf = d.conf
+        if d.task == "centerline":    # split_parts applies each class's own threshold
+            conf = min(conf, self.cfg.centerline.hint_conf)
         kwargs = dict(
-            imgsz=imgsz, conf=d.conf, iou=NMS_IOU, max_det=MAX_DET,
+            imgsz=imgsz, conf=conf, iou=NMS_IOU, max_det=MAX_DET,
             device=self.device, verbose=False,
         )
         if d.half:
@@ -621,15 +624,20 @@ class TiledDetector:
         merge_iou = self.cfg.tiling.merge_iou
         if not self.finds_parts:
             return merge_tiles(parts, tiles, height, width, merge_iou), None
+        # Per class: an animal and its own body overlap, and must not suppress each other.
+        return self._split_parts(
+            merge_tiles(parts, tiles, height, width, merge_iou, per_class=True))
+
+    def _split_parts(self, dets: Detections) -> tuple[Detections, list[dict]]:
         from .centerline import split_parts
 
-        # Per class: an animal and its own body overlap, and must not suppress each other.
-        dets = merge_tiles(parts, tiles, height, width, merge_iou, per_class=True)
-        return split_parts(dets, self.model.names, self.cfg.centerline.hint_conf)
+        return split_parts(dets, self.model.names, self.cfg.detection.conf,
+                           self.cfg.centerline.hint_conf)
 
     def detect_untiled(self, frame_rgb: np.ndarray) -> Detections:
         """Single-shot whole-frame inference. Used by ``trackanno prepare --self-test``."""
         r = self.model.predict(
             np.ascontiguousarray(frame_rgb), **self._predict_kwargs(int(self.cfg.detection.imgsz))
         )[0]
-        return self._result_to_dets(r, 0, 0)
+        dets = self._result_to_dets(r, 0, 0)
+        return self._split_parts(dets)[0] if self.finds_parts else dets

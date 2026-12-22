@@ -106,12 +106,12 @@ def assign_parts(xyxy: np.ndarray, cls: np.ndarray, conf: np.ndarray, names: dic
     return cells
 
 
-def split_parts(dets: Detections, names: dict,
+def split_parts(dets: Detections, names: dict, animal_conf: float,
                 part_conf: float) -> tuple[Detections, list[dict]]:
     """The animals among ``dets``, and for each its box with its body and flagellum boxes."""
     animal = {v: k for k, v in names.items()}["animal"]
     cls, conf = dets.cls.astype(int), dets.conf.astype(float)
-    dets = dets.take(np.flatnonzero((cls == animal) | (conf >= part_conf)))
+    dets = dets.take(np.flatnonzero(conf >= np.where(cls == animal, animal_conf, part_conf)))
     dets = dets.take(_dedup(dets.xyxy.astype(float), dets.cls, dets.conf, animal))
     cells = assign_parts(dets.xyxy.astype(float), dets.cls, dets.conf, names)
     return dets.take(np.flatnonzero(dets.cls == animal)), cells

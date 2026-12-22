@@ -1242,7 +1242,7 @@ def main(argv: list[str] | None = None) -> int:
         print(list_features(cfg))
         return 0
     if args.features_only:
-        build_clip_features(cfg)
+        build_clip_features(cfg, reuse_beats=not args.rebuild_features)
         return 0
     if args.ablate:
         ablate(cfg)

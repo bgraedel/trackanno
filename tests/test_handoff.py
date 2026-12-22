@@ -85,6 +85,17 @@ def test_a_changed_detection_key_marks_the_movie_stale(detected) -> None:
     assert detection_changes(cfg, movie.id) == ["detection.conf"]
 
 
+def test_tracks_of_the_retired_centerline_route_are_stale(detected) -> None:
+    from trackanno.detect.prepare import detection_changes
+
+    cfg, movie, path, info = detected
+    record = {**info["config_fingerprint"], "centerline.enabled": True}
+    _write_record(path, info, record)
+    assert detection_changes(cfg, movie.id) == ["centerline.enabled"]
+    _write_record(path, info, {**record, "centerline.enabled": False})
+    assert detection_changes(cfg, movie.id) == []
+
+
 def test_clip_stage_keys_do_not_mark_the_movie_stale(detected) -> None:
     from trackanno.detect.prepare import handoff_is_fresh
 

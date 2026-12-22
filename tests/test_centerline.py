@@ -104,14 +104,16 @@ def test_every_box_is_fed_with_its_own_parts(case) -> None:
 def test_split_parts_tracks_the_animals_and_keeps_their_parts() -> None:
     xyxy = np.array([[100, 0, 150, 50], [0, 0, 50, 50], [5, 5, 30, 30],   # third: a body seen
                      [10, 10, 20, 20], [110, 10, 120, 20]], np.float32)   # as an animal
-    dets = Detections(xyxy=xyxy, conf=np.array([0.9, 0.8, 0.4, 0.7, 0.27], np.float32),
+    dets = Detections(xyxy=xyxy, conf=np.array([0.9, 0.8, 0.4, 0.37, 0.27], np.float32),
                       cls=np.array([0, 0, 0, 1, 1], np.int32), kpts=None,
                       feats=np.arange(5, dtype=np.float32)[:, None])
-    animals, cells = split_parts(dets, NAMES, 0.3)
+    animals, cells = split_parts(dets, NAMES, 0.25, 0.3)
     assert animals.feats[:, 0].tolist() == [0, 1], "the rows and their features stay aligned"
     assert [c["box"] for c in cells] == animals.xyxy.tolist()
     assert cells[0]["body"] is None, "a part below the hint confidence is no hint"
     assert cells[1]["body"] == [10, 10, 20, 20]
+    animals, cells = split_parts(dets, NAMES, 0.85, 0.3)
+    assert len(animals) == 1, "the detection confidence applies to the animals"
 
 
 def test_the_detector_of_a_centerline_project_returns_animals_with_their_parts(tmp_path) -> None:
@@ -123,6 +125,7 @@ def test_the_detector_of_a_centerline_project_returns_animals_with_their_parts(t
         task, names, model = "detect", NAMES, None
 
         def predict(self, crops, **kw):
+            assert kw["conf"] == 0.3, "the lower of the two confidences"
             rows = torch.tensor([[0, 0, 50, 50, 0.9, 0], [10, 10, 20, 20, 0.8, 1],
                                  [20, 20, 45, 45, 0.7, 2]], dtype=torch.float32)
             boxes = SimpleNamespace(xyxy=rows[:, :4], conf=rows[:, 4], cls=rows[:, 5])
@@ -132,6 +135,7 @@ def test_the_detector_of_a_centerline_project_returns_animals_with_their_parts(t
     cfg, _, _ = prep_project(tmp_path, "centerline-detector")
     cfg.detection.task, cfg.features.enabled = "centerline", False
     cfg.keypoints.nodes = node_names(K)
+    cfg.detection.conf, cfg.centerline.hint_conf = 0.6, 0.3
     detector = TiledDetector(cfg, model=_Yolo())
     dets, cells = detector.detect_cells(np.zeros((100, 100, 3), np.uint8))
     assert dets.xyxy.tolist() == [[0, 0, 50, 50]] and dets.kpts is None

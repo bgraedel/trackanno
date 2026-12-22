@@ -190,10 +190,11 @@ def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter,
     reporter.stage("beat series (frames)", n_frames)
     n_workers = workers.count(len(jobs), n_frames) if parallel else 1
     tasks = ((tdf, cache.settings) for cache, _, tdf in jobs)
+    # results first in zip: read to their end, they leave the worker processes for the next run.
     with closing(workers.run(compute, tasks, n_workers, reporter)) as results:
-        for cache, done in groupby(zip(jobs, results), key=lambda pair: pair[0][0]):
+        for cache, done in groupby(zip(results, jobs), key=lambda pair: pair[1][0]):
             try:
-                for (_, digest, tdf), beats in done:
+                for beats, (_, digest, tdf) in done:
                     cache.add(digest, beats)
                     reporter.advance(len(tdf))
                     reporter.raise_if_cancelled()

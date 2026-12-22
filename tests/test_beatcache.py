@@ -190,3 +190,18 @@ def test_an_error_while_making_the_tasks_is_raised() -> None:
     with pytest.raises(RuntimeError, match="no more"):
         list(workers.run(abs, tasks(), 2, NullReporter()))
     assert not workers._POOL_LOCK.locked()
+
+
+def _pid(_: int) -> int:
+    import os
+
+    return os.getpid()
+
+
+def test_worker_processes_are_kept_between_runs() -> None:
+    """Pools are started once, not once per movie."""
+    from trackanno.measure import workers
+
+    first = set(workers.run(_pid, ((i,) for i in range(40)), 2, NullReporter()))
+    again = set(workers.run(_pid, ((i,) for i in range(40)), 2, NullReporter()))
+    assert again & first

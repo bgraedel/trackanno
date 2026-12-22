@@ -6,7 +6,6 @@ import threading
 from collections import deque
 from concurrent.futures import BrokenExecutor
 from contextlib import closing
-from itertools import chain
 from typing import Callable, Iterable, Iterator
 
 __all__ = ["count", "run"]
@@ -33,7 +32,7 @@ def run(func: Callable, tasks: Iterable[tuple], n_workers: int, reporter) -> Ite
     """``func(*task)`` per task in order: from worker processes, and from this one if they fail.
 
     ``tasks`` is read as the workers take them, possibly from another thread. Close the generator
-    to stop early.
+    to stop early; read to its end, it leaves the processes running for the next call.
     """
     tasks = iter(tasks)
     sent: deque[tuple] = deque()                 # given to the workers, no result yet
@@ -41,15 +40,25 @@ def run(func: Callable, tasks: Iterable[tuple], n_workers: int, reporter) -> Ite
         import joblib
 
         failed: list[Exception] = []
+        reading = threading.Lock()
+        stopped = threading.Event()
 
         def calls():
-            # joblib may read this in a thread of its own, where an error would be lost.
-            try:
-                for task in tasks:
+            # joblib may read this in a thread of its own, where an error would be lost, and
+            # may still be reading when the workers have failed.
+            while True:
+                with reading:
+                    if stopped.is_set():
+                        return
+                    try:
+                        task = next(tasks)
+                    except StopIteration:
+                        return
+                    except Exception as exc:     # noqa: BLE001
+                        failed.append(exc)
+                        return
                     sent.append(task)
-                    yield joblib.delayed(func)(*task)
-            except Exception as exc:             # noqa: BLE001
-                failed.append(exc)
+                yield joblib.delayed(func)(*task)
 
         while not _POOL_LOCK.acquire(timeout=0.2):
             reporter.raise_if_cancelled()
@@ -66,8 +75,13 @@ def run(func: Callable, tasks: Iterable[tuple], n_workers: int, reporter) -> Ite
             reporter.log(f"worker processes failed ({type(exc).__name__}); "
                          "continuing in one process", "warning")
         finally:
+            stopped.set()
             _POOL_LOCK.release()
+        with reading:                            # a task being read is in ``sent`` after this
+            pass
         if failed:
             raise failed[0]
-    for task in chain(sent, tasks):
+    while sent:
+        yield func(*sent.popleft())
+    for task in tasks:
         yield func(*task)
