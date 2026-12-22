@@ -10,7 +10,10 @@ import pytest
 from fixtures import prep_project
 
 from trackanno.config import ConfigError, load_config
-from trackanno.detect.centerline import assign_parts, match_cells, node_names, refine_tracks
+from trackanno.detect.centerline import (
+    assign_parts, check_part_classes, node_names, refine_tracks, split_parts,
+)
+from trackanno.detect.tiling import Detections
 from trackanno.measure import wavespectra as ws
 
 NAMES = {0: "animal", 1: "body", 2: "flagellum"}
@@ -30,13 +33,6 @@ def test_parts_go_to_the_animal_that_holds_them() -> None:
     assert cells[1]["flag"] is None
 
 
-def test_tracked_boxes_match_hint_cells_one_to_one() -> None:
-    cells = [{"box": [0, 0, 10, 10]}, {"box": [100, 100, 110, 110]}]
-    boxes = np.array([[101, 101, 111, 111], [1, 1, 11, 11], [500, 500, 510, 510]], float)
-    assert match_cells(boxes, cells) == [1, 0, None]
-    assert match_cells(boxes, []) == [None, None, None]
-
-
 def test_nodes_are_the_head_then_every_point() -> None:
     assert node_names(4) == ["Head", "Base", "C1", "C2", "Tip"]
 
@@ -50,62 +46,114 @@ class _FakeModel:
     crop = SimpleNamespace(invert_affine=lambda M: M, transform_points=lambda p, M: np.asarray(p))
 
     def __init__(self):
+        self.cells: list = []
         self.fed: list[tuple[int, list[bool]]] = []
-
-    def hint_cells(self, rgb):
-        return []
 
     def inputs(self, cell, planes, frame_hw, history):
         assert len(planes) == len(self.offsets)
+        self.cells.append(cell)
         self.fed.append((cell.track_id, [h is not None for h in history]))
         return np.asarray(cell.box, float), SimpleNamespace(M=None)
 
     def predict(self, xs, dt):
         t = np.linspace(0, 1, self.K)[:, None]
         points = np.stack([b[:2] + t * (b[2:] - b[:2]) for b in xs])
-        return points, np.tile(1.0 - t[:, 0], (len(xs), 1))
+        heads = np.stack([b[:2] - 3.0 for b in xs])
+        return points, np.tile(1.0 - t[:, 0], (len(xs), 1)), heads
 
 
 @pytest.fixture
-def pose_case(tmp_path: Path):
+def case(tmp_path: Path):
     from trackanno.video.movies import Normalizer
 
     cfg, movie, _ = prep_project(tmp_path, "centerline")
-    cfg.detection.task = "pose"
+    cfg.detection.task = "centerline"
     cfg.keypoints.nodes = node_names(K)
     tracks = movie.tracks().query("frame < 20").reset_index(drop=True)
-    for k in range(8):  # the pose model's own 8 nodes
-        tracks[f"kp_x_{k}"] = tracks["x1"] + k
-        tracks[f"kp_y_{k}"] = tracks["y1"] - k
-        tracks[f"kp_c_{k}"] = 0.9
-    return cfg, movie, tracks, Normalizer.from_movie(movie, cfg.normalize)
+    cells = [{"box": b.tolist(), "body": [i, 0, i + 1, 1], "flag": None}
+             for i, b in enumerate(tracks[["x1", "y1", "x2", "y2"]].to_numpy(float))]
+    return cfg, movie, tracks, cells, Normalizer.from_movie(movie, cfg.normalize)
 
 
-def test_refine_keeps_the_head_and_writes_every_point(pose_case) -> None:
-    cfg, movie, tracks, normalizer = pose_case
-    out = refine_tracks(movie, tracks, cfg, normalizer, _FakeModel())
+def test_refine_writes_the_head_and_every_point(case) -> None:
+    cfg, movie, tracks, cells, normalizer = case
+    out = refine_tracks(movie, tracks, cells, cfg, normalizer, _FakeModel())
 
     kp = sorted(c for c in out.columns if c.startswith("kp_"))
     assert kp == sorted(f"kp_{a}_{k}" for k in range(K + 1) for a in "xyc")
     assert len(out) == len(tracks)
-    np.testing.assert_allclose(out["kp_x_0"], tracks["kp_x_0"])
-    np.testing.assert_allclose(out["kp_y_0"], tracks["kp_y_0"])
+    np.testing.assert_allclose(out["kp_x_0"], tracks["x1"] - 3.0, atol=1e-4)
+    np.testing.assert_allclose(out["kp_y_0"], tracks["y1"] - 3.0, atol=1e-4)
+    assert (out["kp_c_0"] == 1.0).all()
     np.testing.assert_allclose(out["kp_x_1"], tracks["x1"], atol=1e-4)  # Base
     np.testing.assert_allclose(out[f"kp_y_{K}"], tracks["y2"], atol=1e-4)  # Tip
     assert (out["kp_c_1"] > out[f"kp_c_{K}"]).all(), "confidence is the visibility"
 
 
-def test_a_node_count_that_does_not_fit_the_model_is_refused(pose_case) -> None:
-    cfg, movie, tracks, normalizer = pose_case
+def test_every_box_is_fed_with_its_own_parts(case) -> None:
+    cfg, movie, tracks, cells, normalizer = case
+    model = _FakeModel()
+    refine_tracks(movie, tracks, cells, cfg, normalizer, model)
+    assert len(model.cells) == len(cells)
+    for cell in model.cells:
+        assert cell.box == cells[cell.body[0]]["box"]
+    with pytest.raises(ValueError, match="cells for"):
+        refine_tracks(movie, tracks, cells[1:], cfg, normalizer, model)
+
+
+def test_split_parts_tracks_the_animals_and_keeps_their_parts() -> None:
+    xyxy = np.array([[100, 0, 150, 50], [0, 0, 50, 50], [5, 5, 30, 30],   # third: a body seen
+                     [10, 10, 20, 20], [110, 10, 120, 20]], np.float32)   # as an animal
+    dets = Detections(xyxy=xyxy, conf=np.array([0.9, 0.8, 0.4, 0.7, 0.27], np.float32),
+                      cls=np.array([0, 0, 0, 1, 1], np.int32), kpts=None,
+                      feats=np.arange(5, dtype=np.float32)[:, None])
+    animals, cells = split_parts(dets, NAMES, 0.3)
+    assert animals.feats[:, 0].tolist() == [0, 1], "the rows and their features stay aligned"
+    assert [c["box"] for c in cells] == animals.xyxy.tolist()
+    assert cells[0]["body"] is None, "a part below the hint confidence is no hint"
+    assert cells[1]["body"] == [10, 10, 20, 20]
+
+
+def test_the_detector_of_a_centerline_project_returns_animals_with_their_parts(tmp_path) -> None:
+    import torch
+
+    from trackanno.detect.tiling import TiledDetector
+
+    class _Yolo:
+        task, names, model = "detect", NAMES, None
+
+        def predict(self, crops, **kw):
+            rows = torch.tensor([[0, 0, 50, 50, 0.9, 0], [10, 10, 20, 20, 0.8, 1],
+                                 [20, 20, 45, 45, 0.7, 2]], dtype=torch.float32)
+            boxes = SimpleNamespace(xyxy=rows[:, :4], conf=rows[:, 4], cls=rows[:, 5])
+            boxes = type("B", (), {**vars(boxes), "__len__": lambda self: 3})()
+            return [SimpleNamespace(boxes=boxes, keypoints=None) for _ in crops]
+
+    cfg, _, _ = prep_project(tmp_path, "centerline-detector")
+    cfg.detection.task, cfg.features.enabled = "centerline", False
+    cfg.keypoints.nodes = node_names(K)
+    detector = TiledDetector(cfg, model=_Yolo())
+    dets, cells = detector.detect_cells(np.zeros((100, 100, 3), np.uint8))
+    assert dets.xyxy.tolist() == [[0, 0, 50, 50]] and dets.kpts is None
+    assert cells[0]["body"] == [10, 10, 20, 20] and cells[0]["flag"] == [20, 20, 45, 45]
+
+
+def test_a_detector_without_the_parts_is_refused() -> None:
+    with pytest.raises(ValueError, match="body, flagellum"):
+        check_part_classes({0: "animal"}, "detection.task centerline", "m.pt")
+
+
+def test_a_node_count_that_does_not_fit_the_model_is_refused(case) -> None:
+    cfg, movie, tracks, cells, normalizer = case
     cfg.keypoints.nodes = node_names(K + 1)
     with pytest.raises(ValueError, match="keypoints.nodes"):
-        refine_tracks(movie, tracks, cfg, normalizer, _FakeModel())
+        refine_tracks(movie, tracks, cells, cfg, normalizer, _FakeModel())
 
 
-def test_each_track_is_fed_only_its_own_history(pose_case) -> None:
-    cfg, movie, tracks, normalizer = pose_case
+def test_each_track_is_fed_only_its_own_history(case) -> None:
+    cfg, movie, tracks, cells, normalizer = case
     model = _FakeModel()
-    refine_tracks(movie, tracks, cfg, normalizer, model)
+    refine_tracks(movie, tracks, cells, cfg, normalizer, model)
     per_track: dict[int, list] = {}
     for track_id, fed in model.fed:
         per_track.setdefault(track_id, []).append(fed)
@@ -159,61 +207,33 @@ def test_a_jittered_centerline_reads_its_own_length() -> None:
     assert smooth == pytest.approx(s[-1], rel=0.05)
 
 
-def test_enabling_it_needs_a_pose_project(root: Path) -> None:
+def test_the_centerline_task_needs_only_its_checkpoint(root: Path) -> None:
     from trackanno.yamledit import set_values
 
-    cfg, _, _ = prep_project(root, "centerline-config")
-    path = cfg.path
-    base = path.read_text(encoding="utf-8")
-    on = {"centerline.enabled": True, "centerline.checkpoint": "a.ckpt",
-          "centerline.hint_model": "b.pt"}
+    cfg, _, _ = prep_project(root, "centerline-task")
+    base = cfg.path.read_text(encoding="utf-8")
+    cfg.path.write_text(set_values(base, {"detection.task": "centerline"}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="centerline.checkpoint"):
+        load_config(cfg.path)
 
-    path.write_text(set_values(base, on), encoding="utf-8")
-    with pytest.raises(ConfigError, match="pose"):
-        load_config(path)
-
-    path.write_text(set_values(base, {**on, "detection.task": "pose"}), encoding="utf-8")
-    assert load_config(path).centerline.enabled
+    cfg.path.write_text(set_values(base, {"detection.task": "centerline",
+                                          "centerline.checkpoint": "a.ckpt"}), encoding="utf-8")
+    cfg = load_config(cfg.path)
+    assert cfg.is_pose and cfg.centerline.enabled and not cfg.needs_keypoints
 
 
-def test_hint_detector_tiles_and_maps_back_to_the_frame() -> None:
-    from trackanno.detect.centerline import CenterlineModel
+def test_the_retired_pose_route_is_refused_with_the_way_out(root: Path) -> None:
+    import warnings
 
-    class _Boxes:
-        def __init__(self, rows):
-            import torch
-            a = torch.tensor(rows, dtype=torch.float32).reshape(-1, 6)
-            self.xyxy, self.conf, self.cls = a[:, :4], a[:, 4], a[:, 5]
-
-    class _Hinter:
-        names = NAMES
-
-        def predict(self, crops, **kw):
-            # Replays one prepared answer per tile, in tile order.
-            out = []
-            for c in crops:
-                out.append(SimpleNamespace(boxes=_Boxes(self.at.pop(0))))
-            return out
-
-    m = object.__new__(CenterlineModel)
-    m.hint_tile, m.hint_overlap, m.hint_merge_iou = 640, 0.4, 0.6
-    m.hint_imgsz, m.hint_conf, m.batch, m.device = 640, 0.3, 4, "cpu"
-    assert m.hint_tiles(600, 600) == [(0, 0, 600, 600)], "a frame that fits is one tile"
-    m.hint_tile = 0
-    assert m.hint_tiles(2400, 2400) == [(0, 0, 2400, 2400)], "hint_tile 0 is the whole frame"
-    m.hint_tile = 640
-    tiles = m.hint_tiles(1300, 1300)
-    assert len(tiles) == 9 and all(x1 - x0 == 640 for x0, _, x1, _ in tiles)
-
-    cell = [(600, 100, 660, 160, 0.9, 0), (602, 102, 620, 120, 0.8, 1)]  # animal, body
-    at = []
-    for x0, y0, x1, y1 in tiles:
-        inside = x0 <= 600 and 660 <= x1 and y0 <= 100 and 160 <= y1
-        at.append([(a - x0, b - y0, c - x0, d - y0, s, k) for a, b, c, d, s, k in cell]
-                  if inside else [])
-    hinter = _Hinter()
-    hinter.at = at
-    m.hinter = hinter
-    cells = m.hint_cells(np.zeros((1300, 1300, 3), np.uint8))
-    assert len(cells) == 1, "the cell seen by two tiles is one cell"
-    assert cells[0]["box"] == [600, 100, 660, 160] and cells[0]["body"] == [602, 102, 620, 120]
+    cfg, _, _ = prep_project(root, "centerline-old")
+    base = cfg.path.read_text(encoding="utf-8")
+    assert "\ncenterline:" not in base
+    base += '\ncenterline:\n  enabled: false\n  hint_model: ""\n  code: ""\n'
+    cfg.path.write_text(base, encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # what the old template wrote is no reason to warn
+        assert not load_config(cfg.path).centerline.enabled
+    cfg.path.write_text(base.replace("enabled: false\n  hint", "enabled: true\n  hint"),
+                        encoding="utf-8")
+    with pytest.raises(ConfigError, match="detection.task to centerline"):
+        load_config(cfg.path)

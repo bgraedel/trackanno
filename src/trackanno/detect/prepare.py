@@ -43,8 +43,12 @@ def run_tracking(
     normalizer: Normalizer | None,
     limit_frames: int | None = None,
     reporter: Reporter | None = None,
+    cells: list[dict] | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray | None, Normalizer]:
     """Detect and track every frame; returns ``(tracks, features, normalizer)``.
+
+    With task centerline, ``cells`` is filled with one entry per row of the tracks: the
+    animal's box and its body and flagellum boxes.
 
     Without a ``normalizer`` each frame's levels are measured as it is read, and the returned
     one is the per-frame curve they make. The next frames are read while the detector runs.
@@ -68,10 +72,15 @@ def run_tracking(
         if row is not None:
             levels.append(row)
         check_free_ram(f"at frame {f} of {movie.id}")
-        dets = detector.detect(rgb)
+        if cells is None:
+            dets, found = detector.detect(rgb), None
+        else:
+            dets, found = detector.detect_cells(rgb)
         ids, idx = tracker.update(dets)
         if len(ids) == 0:
             continue
+        if found is not None:
+            cells.extend(found[int(i)] for i in idx)
         frames_c.append(np.full(len(ids), f, dtype=np.int32))
         ids_c.append(ids.astype(np.int32))
         box_c.append(dets.xyxy[idx])
@@ -123,9 +132,7 @@ _DETECT_KEYS = (
     "normalize.mode", "normalize.percentiles",
     "nd2.channel", "nd2.z", "tiff.channel",
     "nd2.fps", "tiff.fps",   # scale the tracker's track_buffer
-    "centerline.enabled", "centerline.checkpoint", "centerline.hint_model",
-    "centerline.stack_stride", "centerline.hint_conf", "centerline.hint_imgsz",
-    "centerline.hint_tile",
+    "centerline.checkpoint", "centerline.stack_stride", "centerline.hint_conf",
 )
 # Settings that change what the clip stage cuts from the same tracks.
 _CLIP_KEYS = (
@@ -556,15 +563,17 @@ def detect_movie(
             n_frames=limit_frames,
         )
 
-    # Loaded first: it names the output nodes, and tracking keeps the pose Head only with names.
-    centerline = _centerline_model(detector, cfg, reporter) if cfg.centerline.enabled else None
+    # Loaded first: a checkpoint that cannot run fails before the tracking, not after it.
+    traced = cfg.detection.task == "centerline"
+    centerline = _centerline_model(detector, cfg, reporter) if traced else None
+    cells: list[dict] | None = [] if traced else None
     tracks, feats, normalizer = run_tracking(
-        movie, detector, cfg, normalizer, limit_frames, reporter)
+        movie, detector, cfg, normalizer, limit_frames, reporter, cells)
     normalizer.save(out_dir / NORM_FILE)
     if centerline is not None:
         from .centerline import refine_tracks
 
-        tracks = refine_tracks(movie, tracks, cfg, normalizer, centerline, reporter)
+        tracks = refine_tracks(movie, tracks, cells, cfg, normalizer, centerline, reporter)
     tracks.to_parquet(out_dir / TRACKS_FILE, index=False)
 
     feature_path = out_dir / FEATURES_FILE

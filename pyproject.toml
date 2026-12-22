@@ -39,6 +39,8 @@ dependencies = [
     # it is absent, which uv sync then prunes again - pin it so the environment
     # stays reproducible and no run mutates its own venv mid-flight.
     "lap>=0.5.12",
+    # The centerline model's backbone (detection.task: centerline).
+    "timm>=1.0.15",
 ]
 
 [dependency-groups]
@@ -70,9 +72,6 @@ cpu = [
     "torch>=2.2",
     "torchvision>=0.17",
 ]
-# centerline.enabled: the centerline model's backbone. The centerline code itself is
-# found at centerline.code, or installed next to trackanno.
-centerline = ["timm>=1.0.15"]
 
 [project.scripts]
 # `uv tool install .` puts `trackanno` on PATH; that one command IS the app.

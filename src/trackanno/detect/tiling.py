@@ -454,7 +454,7 @@ class TiledDetector:
         else:
             print(f"[trackanno] {told}")
         self.model = model if model is not None else YOLO(str(cfg.paths.model))
-        if cfg.is_pose and getattr(self.model, "task", None) != "pose":
+        if cfg.detection.task == "pose" and getattr(self.model, "task", None) != "pose":
             raise ValueError(
                 f"detection.task is 'pose' but the model at {cfg.paths.model} has "
                 f"task={getattr(self.model, 'task', None)!r}"
@@ -462,12 +462,12 @@ class TiledDetector:
         model_kpts = getattr(getattr(self.model, "model", None), "kpt_shape", None)
         model_kpts = int(model_kpts[0]) if model_kpts else None
 
-        centerline = getattr(getattr(cfg, "centerline", None), "enabled", False)
-        if centerline and cfg.is_pose:
-            # keypoints.nodes name the centerline output; this reads the pose model's own.
-            if not model_kpts:
-                raise ValueError(f"centerline.enabled needs a pose model; {cfg.paths.model} "
-                                 "predicts no keypoints")
+        # Task centerline: the detector also finds the body and flagellum of each animal.
+        self.finds_parts = cfg.detection.task == "centerline"
+        if self.finds_parts:
+            from .centerline import check_part_classes
+
+            check_part_classes(self.model.names, "detection.task centerline", cfg.paths.model)
         elif cfg.needs_keypoints:
             if not model_kpts:
                 raise ValueError(
@@ -485,7 +485,8 @@ class TiledDetector:
                 f"model has {model_kpts} keypoints but keypoints.nodes lists "
                 f"{cfg.n_keypoints}; fix keypoints.nodes"
             )
-        self.n_kpts = model_kpts if centerline and cfg.is_pose else cfg.n_keypoints
+        # keypoints.nodes name the centerline's output, not this detector's.
+        self.n_kpts = 0 if self.finds_parts else cfg.n_keypoints
         self._grid_cache: dict[tuple[int, int], list[tuple[int, int, int, int]]] = {}
 
         # Embedding hook on the head, installed for the detector's lifetime.
@@ -598,6 +599,12 @@ class TiledDetector:
 
     def detect(self, frame_rgb: np.ndarray) -> Detections:
         """Detections for one full RGB uint8 frame, in original pixel coordinates."""
+        return self.detect_cells(frame_rgb)[0]
+
+    def detect_cells(self, frame_rgb: np.ndarray) -> tuple[Detections, list[dict] | None]:
+        """:meth:`detect`, plus each animal's body and flagellum box with task centerline.
+
+        The detections are then the animals only, and the list is aligned with them."""
         height, width = frame_rgb.shape[:2]
         tiles = self.tiles_for(height, width)
 
@@ -611,7 +618,14 @@ class TiledDetector:
 
         parts = [self._result_to_dets(r, tile[0], tile[1], feats)
                  for r, tile, feats in zip(results, tiles, feat_blocks)]
-        return merge_tiles(parts, tiles, height, width, self.cfg.tiling.merge_iou)
+        merge_iou = self.cfg.tiling.merge_iou
+        if not self.finds_parts:
+            return merge_tiles(parts, tiles, height, width, merge_iou), None
+        from .centerline import split_parts
+
+        # Per class: an animal and its own body overlap, and must not suppress each other.
+        dets = merge_tiles(parts, tiles, height, width, merge_iou, per_class=True)
+        return split_parts(dets, self.model.names, self.cfg.centerline.hint_conf)
 
     def detect_untiled(self, frame_rgb: np.ndarray) -> Detections:
         """Single-shot whole-frame inference. Used by ``trackanno prepare --self-test``."""

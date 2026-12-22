@@ -212,22 +212,20 @@ def test_the_restored_settings_round_trip_and_load(app, root: Path) -> None:
 def test_a_fixed_set_of_values_is_never_free_text(app) -> None:
     """Every setting with a fixed set of values is a combo of exactly that set."""
     from trackanno.config import meta_for
-    from trackanno.gui.configform import CENTERLINE_TASK, FIELDS, ConfigForm, _options
+    from trackanno.gui.configform import FIELDS, ConfigForm, _options
 
     form = ConfigForm("all")
     for section, key, kind, _label, _tip, extra in FIELDS:
         dotted = f"{section}.{key}"
         choices = meta_for(dotted).get("choices")
         if choices:
-            # The task combo adds one choice, written as task pose + centerline.enabled.
             assert kind == ("task" if dotted == "detection.task" else "choice"), (
                 f"{dotted} is a combo: {kind}")
             assert _options(dotted, extra) == [str(c) for c in choices], (
                 f"{dotted} offers the schema's choices")
             offered = [form._widgets[dotted].itemText(i)
                        for i in range(form._widgets[dotted].count())]
-            assert offered == [str(c) for c in choices] + (
-                [CENTERLINE_TASK] if kind == "task" else []), f"{dotted}: {offered}"
+            assert offered == [str(c) for c in choices], f"{dotted}: {offered}"
             assert not form._widgets[dotted].isEditable(), f"{dotted} cannot be typed into"
     assert all(_options(f"{f[0]}.{f[1]}", f[5]) for f in FIELDS if f[2] == "choice"), (
         "every combo has options to offer")
@@ -543,28 +541,25 @@ def test_a_group_this_project_cannot_compute_is_flagged(app, picker) -> None:
     assert "detection.task" in groups.note.text(), groups.note.text()
 
 
-def test_centerline_is_a_task_choice_written_as_pose_plus_the_switch(app) -> None:
-    """'pose + centerline' sits beside pose and detect; config.yaml keeps task: pose."""
-    from trackanno.gui.configform import CENTERLINE_TASK, ConfigForm
+def test_centerline_is_a_task_like_the_others(app) -> None:
+    """One task and one file, shown only with that task."""
+    from trackanno.gui.configform import ConfigForm
 
     form = ConfigForm("basic")
     task = form._widgets["detection.task"]
-    assert [task.itemText(i) for i in range(task.count())][-1] == CENTERLINE_TASK
-    for key in ("centerline.checkpoint", "centerline.hint_model", "tiff.pixel_size_um"):
-        assert key in form._widgets, f"{key} is on the basic page"
-    assert "centerline.enabled" not in form._widgets, "the task combo owns the switch"
-    assert "centerline.checkpoint" not in ConfigForm("advanced")._widgets
 
-    form.load(_raw({"detection.task": "pose", "centerline.enabled": True,
-                    "centerline.checkpoint": "a.ckpt"}))
-    assert task.currentText() == CENTERLINE_TASK and form.centerline_on()
-    assert not form._groups["Centerline"].isHidden()
-    assert form.values() == {}, "loading changes nothing"
-
-    task.setCurrentText("pose")
-    assert form.values() == {"centerline.enabled": False}
-    assert form._groups["Centerline"].isHidden(), "its fields hide with the task"
+    def shown(key: str) -> bool:
+        layout, field = form._lines[key]
+        return layout.isRowVisible(field)
 
     form.load(_raw({"detection.task": "detect"}))
-    task.setCurrentText(CENTERLINE_TASK)
-    assert form.values() == {"detection.task": "pose", "centerline.enabled": True}
+    assert [task.itemText(i) for i in range(task.count())] == ["centerline", "pose", "detect"]
+    assert not shown("centerline.checkpoint")
+    task.setCurrentText("centerline")
+    assert form.centerline_on() and shown("centerline.checkpoint")
+    assert form.values() == {"detection.task": "centerline"}
+    assert "centerline.checkpoint" in form.warnings()
+    form.load(_raw({"detection.task": "centerline", "centerline.checkpoint": "a.ckpt"}))
+    assert shown("centerline.checkpoint") and form.values() == {}
+    task.setCurrentText("pose")
+    assert not shown("centerline.checkpoint")

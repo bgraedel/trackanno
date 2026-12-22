@@ -36,7 +36,7 @@ _PROJECT_PATHS = {
 }
 
 # Kept in a template but only valid on this computer; flagged on export.
-_LOCAL_FILES = ("paths.model", "centerline.checkpoint", "centerline.hint_model", "centerline.code")
+_LOCAL_FILES = ("paths.model", "centerline.checkpoint")
 
 
 @dataclass(frozen=True)
@@ -311,7 +311,7 @@ def missing_files(path: str | Path) -> dict[str, str]:
     for key, value in local_files(path).items():
         target = Path(value)
         absolute = target.is_absolute() or value.startswith("//")
-        if not absolute or not _exists(target, "dir" if key == "centerline.code" else "file"):
+        if not absolute or not _exists(target, "file"):
             out[key] = value
     return out
 

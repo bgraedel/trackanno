@@ -22,12 +22,8 @@ from ..project import _exists
 from .theme import compact_button
 
 __all__ = ["ConfigForm", "CategoryEditor", "KeypointEditor", "GROUPS", "FIELDS",
-           "BASIC", "NEEDS_REPREPARE", "HAS_STATUS", "CENTERLINE_TASK"]
+           "BASIC", "NEEDS_REPREPARE", "HAS_STATUS"]
 
-# The task combo's third choice. Not a value of detection.task: it is written as
-# detection.task: pose plus centerline.enabled: true, the pose model still tracking.
-CENTERLINE_TASK = "pose + centerline"
-CENTERLINE_KEYS = ("centerline.checkpoint", "centerline.hint_model")
 # A tristate combo's items and the values they write.
 TRISTATE = {"auto": "auto", "on": True, "off": False}
 
@@ -64,6 +60,8 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
     ]),
     ("Detection", "How animals are found in each frame.", [
         ("detection.task", "task", "task", {}),
+        ("centerline.checkpoint", "file", "centerline checkpoint",
+         {"filter": "Checkpoints (*.ckpt);;All files (*)"}),
         ("detection.device", "choice", "compute device",
          {"options": ["auto", "cpu", "0", "mps"]}),
         ("detection.conf", "float", "confidence", {"step": 0.05}),
@@ -77,13 +75,6 @@ GROUPS: list[tuple[str, str, list[tuple[str, str, str, dict]]]] = [
         ("tiling.tile", "int", "tile size", {"max": 8192, "step": 32}),
         ("tiling.overlap", "float", "tile overlap", {"step": 0.05}),
         ("tiling.merge_iou", "float", "merge IoU", {"step": 0.05}),
-    ]),
-    ("Centerline", "Task pose + centerline: a model traces the whole flagellum after the "
-     "pose model has tracked the cells.", [
-        ("centerline.checkpoint", "file", "centerline checkpoint",
-         {"filter": "Checkpoints (*.ckpt);;All files (*)"}),
-        ("centerline.hint_model", "file", "body and flagellum detector",
-         {"filter": "PyTorch weights (*.pt);;All files (*)"}),
     ]),
     ("Tracking", "Linking detections across frames.", [
         ("tracking.backend", "choice", "tracker", {}),
@@ -144,7 +135,7 @@ FIELDS: list[tuple[str, str, str, str, str, dict]] = [
 BASIC = {
     "paths.video_dir", "paths.model", "paths.work_dir", "paths.csv",
     "tiff.fps", "tiff.pixel_size_um", "nd2.fps", "nd2.pixel_size_um",
-    "detection.task", "detection.device", *CENTERLINE_KEYS,
+    "detection.task", "detection.device", "centerline.checkpoint",
     "tracking.min_track_length",
     "clips.frames", "clips.min_clip_frames", "clips.stride", "clips.window_mode",
     "clips.follow", "clips.pad",
@@ -179,7 +170,8 @@ class ConfigForm(QScrollArea):
         self._kinds: dict[str, str] = {}
         self._status: dict[str, QLabel] = {}
         self._rows: dict[str, QHBoxLayout] = {}
-        self._groups: dict[str, QGroupBox] = {}
+        # The form layout and field of each row, to show and hide it.
+        self._lines: dict[str, tuple[QFormLayout, QWidget]] = {}
         # Values at load; values() returns only what differs.
         self._at_load: dict[str, Any] = {}
         # Original tooltips while mark() shows a warning instead.
@@ -212,11 +204,12 @@ class ConfigForm(QScrollArea):
                 widget.setToolTip(tip)
                 name = QLabel(label + ("  *" if dotted in NEEDS_REPREPARE else ""))
                 name.setToolTip(tip)
-                form.addRow(name, self._with_status(dotted, widget))
+                field = self._with_status(dotted, widget)
+                form.addRow(name, field)
+                self._lines[dotted] = (form, field)
                 self._widgets[dotted] = widget
                 self._kinds[dotted] = kind
             layout.addWidget(box)
-            self._groups[title] = box
 
         note = QLabel("Settings marked <b>*</b> need Detect &amp; crop re-run.")
         note.setWordWrap(True)
@@ -298,7 +291,7 @@ class ConfigForm(QScrollArea):
             return widget
         if kind == "task":
             widget = QComboBox()
-            widget.addItems(_options(dotted, extra) + [CENTERLINE_TASK])
+            widget.addItems(_options(dotted, extra))
             widget.currentTextChanged.connect(self._paint_task)
             widget.currentTextChanged.connect(self.changed)
             return widget
@@ -334,23 +327,20 @@ class ConfigForm(QScrollArea):
         for dotted, widget in self._widgets.items():
             if dotted in values:
                 value = values[dotted]
-                if self._kinds[dotted] == "task" and value == "pose" and values.get(
-                        "centerline.enabled"):
-                    value = CENTERLINE_TASK
                 self._set(widget, self._kinds[dotted], value)
         self._paint_task()
         self._at_load = self.current()
 
     def centerline_on(self) -> bool:
-        """Whether the task combo (on this form) has the centerline chosen."""
+        """Whether the task on this form is centerline."""
         widget = self._widgets.get("detection.task")
-        return widget is not None and widget.currentText() == CENTERLINE_TASK
+        return widget is not None and widget.currentText() == "centerline"
 
     def _paint_task(self, *_args) -> None:
-        """The centerline's own fields show only with its task."""
-        box = self._groups.get("Centerline")
-        if box is not None and "detection.task" in self._widgets:
-            box.setVisible(self.centerline_on())
+        """The checkpoint field shows only with the task that reads it."""
+        if "detection.task" in self._widgets:
+            form, field = self._lines["centerline.checkpoint"]
+            form.setRowVisible(field, self.centerline_on())
 
     def _set(self, widget: QWidget, kind: str, value: Any) -> None:
         widget.blockSignals(True)
@@ -424,8 +414,8 @@ class ConfigForm(QScrollArea):
             return p if p.is_absolute() or str(p).startswith("//") else (root or Path.cwd()) / p
 
         checks = [("paths.video_dir", "folder"), ("paths.model", "file"), ("paths.work_dir", None)]
-        if values.get("centerline.enabled"):
-            checks += [("centerline.checkpoint", "file"), ("centerline.hint_model", "file")]
+        if self.centerline_on():
+            checks.append(("centerline.checkpoint", "file"))
         for key, must in checks:
             if key not in values:
                 continue
@@ -482,14 +472,10 @@ class ConfigForm(QScrollArea):
             kind = self._kinds[dotted]
             if kind == "bool":
                 out[dotted] = bool(widget.isChecked())
-            elif kind == "choice":
+            elif kind in ("choice", "task"):
                 out[dotted] = widget.currentText().strip()
             elif kind == "tristate":
                 out[dotted] = TRISTATE[widget.currentText()]
-            elif kind == "task":
-                on = widget.currentText() == CENTERLINE_TASK
-                out[dotted] = "pose" if on else widget.currentText().strip()
-                out["centerline.enabled"] = on
             elif kind == "int":
                 out[dotted] = int(widget.value())
             elif kind == "float":
