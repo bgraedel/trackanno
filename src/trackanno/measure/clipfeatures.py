@@ -196,9 +196,9 @@ def movie_codes(cfg: Config, movie_dir: Path, tracks: pd.DataFrame, embeddings: 
 
 
 def sorted_tracks(tracks: pd.DataFrame, track_ids: Iterable[int]) -> Iterator[pd.DataFrame]:
-    """The frame-sorted rows of each track in ``track_ids``."""
+    """The frame-sorted rows of each track in ``track_ids``, by ascending id."""
     kept = tracks[tracks["track_id"].isin(list(track_ids))]
-    for _, tdf in kept.groupby("track_id", sort=False):
+    for _, tdf in kept.groupby("track_id", sort=True):
         yield tdf.sort_values("frame")
 
 

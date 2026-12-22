@@ -7,12 +7,14 @@ windows too sparse to score keep a row with ``skip_reason``.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 import pandas as pd
 
-from ..measure import beatcache, embeddings as emb
+from ..measure import beatcache, embeddings as emb, workers
 from ..measure.clipfeatures import (
     CLIP_FEATURES_FILE, FEATURE_VERSION, movie_codes, sorted_tracks,
     window_features,
@@ -178,6 +180,73 @@ def _load_bases(cfg: Config, reporter) -> dict:
 # --------------------------------------------------------------------------- #
 # the table
 # --------------------------------------------------------------------------- #
+def _track_tasks(cfg: Config, plans: list[tuple]) -> Iterator[tuple]:
+    """The ``window_features`` arguments of every planned track, as build_clip_features gives
+    them, in the order :func:`_dense_rows` reads the results."""
+    for _, tracks, codes, header, windows, _, cache in plans:
+        fps = float(header["movie"]["fps"])
+        um_per_px = pixel_size_um(cfg, header["movie"])
+        for tdf in sorted_tracks(tracks, windows):
+            yield (tdf, cfg, fps, windows[int(tdf["track_id"].iloc[0])],
+                   {n: c[tdf.index.to_numpy()] for n, c in codes.items()},
+                   um_per_px, cache.get(tdf))
+        cache.release()
+
+
+def _dense_rows(cfg: Config, plans: list[tuple], measured: Iterator[list[dict]],
+                min_present: int, reporter) -> tuple[list[dict], int, int]:
+    """The table's rows, and the detected frames any window and a featurised one reach."""
+    rows: list[dict] = []
+    # Distinct detected frames reached by any window, and by a featurised one.
+    covered = usable = 0
+    for d, tracks, _, _, windows, border_frames, _ in plans:
+        movie_id = d.name
+        for tdf in sorted_tracks(tracks, windows):
+            track_id = int(tdf["track_id"].iloc[0])
+            frames = tdf["frame"].to_numpy(dtype=np.int64)
+            reached = np.zeros(frames.size, dtype=bool)
+            featurised = np.zeros(frames.size, dtype=bool)
+            for (f_start, f_end), features in zip(windows[track_id], next(measured)):
+                reporter.raise_if_cancelled()
+                reporter.advance()
+                sel = (frames >= f_start) & (frames < f_end)
+                reached |= sel
+                n_present = int(sel.sum())
+                entry = {
+                    "clip_id": clip_id_for(movie_id, track_id, f_start),
+                    "movie_id": movie_id,
+                    "track_id": int(track_id),
+                    "f_start": int(f_start),
+                    "f_end": int(f_end),
+                    "n_present": n_present,
+                    "skip_reason": "",
+                }
+                n_border = _n_border(border_frames.get(track_id), f_start, f_end)
+                if too_much_border(n_border, n_present, cfg):
+                    entry["skip_reason"] = (
+                        f"{n_border} of {n_border + n_present} detection(s) in "
+                        f"frames {f_start}-{f_end} are within "
+                        f"tracking.border_margin_px "
+                        f"({cfg.tracking.border_margin_px}px) of the frame edge"
+                    )
+                    rows.append(entry)
+                    continue
+                if n_present < min_present:
+                    entry["skip_reason"] = (
+                        f"only {n_present} detection(s) in frames {f_start}-{f_end}; "
+                        f"a window needs {min_present}"
+                    )
+                    rows.append(entry)
+                    continue
+
+                featurised |= sel
+                entry.update(features)
+                rows.append(entry)
+            covered += int(reached.sum())
+            usable += int(featurised.sum())
+    return rows, covered, usable
+
+
 def build_dense_features(
     cfg: Config, reporter=None, verbose: bool = False,
     embeddings: dict | None = None, required: list[str] | None = None,
@@ -226,65 +295,10 @@ def build_dense_features(
         ((cache, sorted_tracks(tracks, windows))
          for _, tracks, _, _, windows, _, cache in plans), reporter)
     reporter.stage("dense clip features", total)
-    rows: list[dict] = []
-    # Distinct detected frames reached by any window, and by a featurised one.
-    covered = usable = 0
-    for d, tracks, codes, header, windows, border_frames, cache in plans:
-        movie_id = d.name
-        fps = float(header["movie"]["fps"])
-        um_per_px = pixel_size_um(cfg, header["movie"])
-        by_track = {int(t): df for t, df in tracks.groupby("track_id", sort=False)}
-
-        for track_id in sorted(windows):
-            tdf = by_track[track_id].sort_values("frame")
-            frames = tdf["frame"].to_numpy(dtype=np.int64)
-            # The same entry point as build_clip_features, once per track.
-            spans = windows[track_id]
-            measured = window_features(
-                tdf, cfg, fps, spans,
-                {n: c[tdf.index.to_numpy()] for n, c in codes.items()},
-                um_per_px, cache.get(tdf))
-            reached = np.zeros(frames.size, dtype=bool)
-            featurised = np.zeros(frames.size, dtype=bool)
-            for (f_start, f_end), features in zip(spans, measured):
-                reporter.raise_if_cancelled()
-                reporter.advance()
-                sel = (frames >= f_start) & (frames < f_end)
-                reached |= sel
-                n_present = int(sel.sum())
-                entry = {
-                    "clip_id": clip_id_for(movie_id, track_id, f_start),
-                    "movie_id": movie_id,
-                    "track_id": int(track_id),
-                    "f_start": int(f_start),
-                    "f_end": int(f_end),
-                    "n_present": n_present,
-                    "skip_reason": "",
-                }
-                n_border = _n_border(border_frames.get(track_id), f_start, f_end)
-                if too_much_border(n_border, n_present, cfg):
-                    entry["skip_reason"] = (
-                        f"{n_border} of {n_border + n_present} detection(s) in "
-                        f"frames {f_start}-{f_end} are within "
-                        f"tracking.border_margin_px "
-                        f"({cfg.tracking.border_margin_px}px) of the frame edge"
-                    )
-                    rows.append(entry)
-                    continue
-                if n_present < min_present:
-                    entry["skip_reason"] = (
-                        f"only {n_present} detection(s) in frames {f_start}-{f_end}; "
-                        f"a window needs {min_present}"
-                    )
-                    rows.append(entry)
-                    continue
-
-                featurised |= sel
-                entry.update(features)
-                rows.append(entry)
-            covered += int(reached.sum())
-            usable += int(featurised.sum())
-        cache.release()
+    n_workers = workers.count(sum(len(windows) for *_, windows, _, _ in plans), total)
+    with closing(workers.run(window_features, _track_tasks(cfg, plans), n_workers,
+                             reporter)) as measured:
+        rows, covered, usable = _dense_rows(cfg, plans, measured, min_present, reporter)
 
     out = pd.DataFrame(rows)
     if not out.empty:

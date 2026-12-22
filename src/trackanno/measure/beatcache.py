@@ -10,12 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import threading
-from concurrent.futures import BrokenExecutor
 from contextlib import closing
 from itertools import groupby
 from pathlib import Path
-from typing import Iterable, Iterator, NamedTuple
+from typing import Iterable, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -23,7 +21,7 @@ import pandas as pd
 from ..annotate.clips import TRACKS_FILE, StagedWrite
 from ..config import Config
 from ..video.movies import pixel_size_um
-from . import instantaneous, wavespectra
+from . import instantaneous, wavespectra, workers
 from .clipfeatures import SPECTRAL_HOP
 
 __all__ = ["BEATS_FILE", "Beats", "BeatCache", "BeatSettings", "compute", "fill"]
@@ -31,12 +29,6 @@ __all__ = ["BEATS_FILE", "Beats", "BeatCache", "BeatSettings", "compute", "fill"
 BEATS_FILE = "beats.npz"
 # Bump with clipfeatures.FEATURE_VERSION when a wave_* or inst_* series changes.
 BEATS_VERSION = 1
-# Below this many frames one process finishes before the workers have started.
-PARALLEL_MIN_FRAMES = 5_000
-FRAMES_PER_WORKER = 2_000
-MAX_WORKERS = 32
-# joblib has one pool per process: cancelling a run would stop another thread's workers.
-_POOL_LOCK = threading.Lock()
 
 
 class Beats(NamedTuple):
@@ -182,42 +174,6 @@ class BeatCache:
         return self._load().get(self._digest(tdf)) if self.enabled else None
 
 
-def _workers(n_tracks: int, n_frames: int) -> int:
-    """Processes to use, one core left free. ``LOKY_MAX_CPU_COUNT`` lowers the core count."""
-    import joblib
-
-    if n_frames < PARALLEL_MIN_FRAMES:
-        return 1
-    return max(1, min(joblib.cpu_count() - 1, n_tracks, n_frames // FRAMES_PER_WORKER,
-                      MAX_WORKERS))
-
-
-def _results(jobs: list[tuple], n_workers: int, reporter) -> Iterator[Beats]:
-    """Each job's series in order: from worker processes, and from this one if they fail."""
-    import joblib
-
-    done = 0
-    if n_workers > 1:
-        while not _POOL_LOCK.acquire(timeout=0.2):
-            reporter.raise_if_cancelled()
-        try:
-            # The default backend does not import the caller's main module in its workers, so
-            # scripts and notebooks need no guard.
-            results = joblib.Parallel(n_jobs=n_workers, return_as="generator", max_nbytes=None)(
-                joblib.delayed(compute)(tdf, cache.settings) for cache, _, tdf in jobs)
-            with closing(results):
-                for beats in results:
-                    done += 1
-                    yield beats
-        except (BrokenExecutor, OSError) as exc:
-            reporter.log(f"worker processes failed ({type(exc).__name__}); "
-                         "continuing in one process", "warning")
-        finally:
-            _POOL_LOCK.release()
-    for cache, _, tdf in jobs[done:]:
-        yield compute(tdf, cache.settings)
-
-
 def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter,
          parallel: bool = True) -> None:
     """Compute what each cache is missing for its tracks, saving each movie as it completes.
@@ -232,8 +188,9 @@ def fill(movies: Iterable[tuple[BeatCache, Iterable[pd.DataFrame]]], reporter,
         return
     n_frames = sum(len(tdf) for *_, tdf in jobs)
     reporter.stage("beat series (frames)", n_frames)
-    n_workers = _workers(len(jobs), n_frames) if parallel else 1
-    with closing(_results(jobs, n_workers, reporter)) as results:
+    n_workers = workers.count(len(jobs), n_frames) if parallel else 1
+    tasks = ((tdf, cache.settings) for cache, _, tdf in jobs)
+    with closing(workers.run(compute, tasks, n_workers, reporter)) as results:
         for cache, done in groupby(zip(jobs, results), key=lambda pair: pair[0][0]):
             try:
                 for (_, digest, tdf), beats in done:

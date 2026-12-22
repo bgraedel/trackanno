@@ -365,27 +365,28 @@ def window_values(series: pd.DataFrame | None, f_start: int, f_end: int) -> dict
     out = {c: np.nan for c in CLIP_COLUMNS}
     if series is None or len(series) == 0:
         return out
-    rows = series.loc[(series.index >= f_start) & (series.index < f_end)]
-    if len(rows) == 0:
+    frames = series.index.to_numpy()
+    block = series.to_numpy(dtype=float)[(frames >= f_start) & (frames < f_end)]
+    if len(block) == 0:
         return out
-    excess = rows["inst_excess"].to_numpy(dtype=float)
+    rows = dict(zip(series.columns, block.T))
+    excess = rows["inst_excess"]
     seen = np.isfinite(excess)          # inside the cone of influence
     confident = seen & (excess >= CONFIDENT_EXCESS)
     out["inst_confident_frac"] = float(confident.sum() / seen.sum()) if seen.any() else np.nan
     # A clip wholly outside the cone still reads a weaker beat from all its frames.
-    used = seen if seen.any() else np.ones(len(rows), dtype=bool)
+    used = seen if seen.any() else np.ones(len(block), dtype=bool)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         for col in SERIES_COLUMNS:
-            values = rows[col].to_numpy(dtype=float)
-            values = values if col in _ALL_FRAMES else values[used]
+            values = rows[col] if col in _ALL_FRAMES else rows[col][used]
             if np.isfinite(values).any():
                 out[col] = float(np.nanmedian(values))
         out["inst_direction"] = float(np.sign(out["inst_flow"])) or np.nan
-        freq = rows["inst_freq_hz"].to_numpy(dtype=float)[used]
+        freq = rows["inst_freq_hz"][used]
         if np.isfinite(freq).sum() >= 2:
             out["inst_freq_sd_hz"] = float(np.nanstd(freq))
-        angle = rows["inst_angle_mean"].to_numpy(dtype=float)
+        angle = rows["inst_angle_mean"]
         if np.isfinite(angle).sum() >= 2:
             out["inst_angle_sd"] = float(np.nanstd(angle))
     if np.isfinite(out["inst_excess"]):

@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from fixtures import make_project
 from trackanno.config import load_config
-from trackanno.measure import beatcache
+from trackanno.measure import beatcache, workers
 from trackanno.measure.clipfeatures import build_clip_features
 from trackanno.progress import Cancelled, NullReporter
 from trackanno.project import write_config
@@ -104,7 +104,7 @@ def test_an_unreadable_file_is_computed_again(cfg, computed) -> None:
 
 def test_several_processes_give_the_same_table(cfg, monkeypatch) -> None:
     serial = build_clip_features(cfg, verbose=False)
-    monkeypatch.setattr(beatcache, "_workers", lambda n_tracks, n_frames: 2)
+    monkeypatch.setattr(workers, "count", lambda n_tasks, n_units: 2)
     several = build_clip_features(cfg, verbose=False, reuse_beats=False)
     # A worker's single BLAS thread rounds the last bits differently.
     pd.testing.assert_frame_equal(several, serial, rtol=1e-9, atol=1e-12)
@@ -124,10 +124,10 @@ def test_failed_workers_leave_the_rest_to_this_process(cfg, computed, monkeypatc
         raise TerminatedWorkerError("killed")
 
     monkeypatch.setattr(joblib.Parallel, "__call__", dying)
-    monkeypatch.setattr(beatcache, "_workers", lambda n_tracks, n_frames: 2)
+    monkeypatch.setattr(workers, "count", lambda n_tasks, n_units: 2)
     _same(build_clip_features(cfg, verbose=False, reuse_beats=False), expected)
     assert len(computed) == n_tracks, "each track once"
-    assert not beatcache._POOL_LOCK.locked()
+    assert not workers._POOL_LOCK.locked()
 
 
 def test_waiting_for_the_pool_can_be_cancelled(cfg, monkeypatch) -> None:
@@ -135,8 +135,8 @@ def test_waiting_for_the_pool_can_be_cancelled(cfg, monkeypatch) -> None:
         def cancelled(self) -> bool:
             return True
 
-    monkeypatch.setattr(beatcache, "_workers", lambda n_tracks, n_frames: 2)
-    with beatcache._POOL_LOCK, pytest.raises(Cancelled):
+    monkeypatch.setattr(workers, "count", lambda n_tasks, n_units: 2)
+    with workers._POOL_LOCK, pytest.raises(Cancelled):
         build_clip_features(cfg, verbose=False, reporter=Stopped())
 
 
@@ -172,3 +172,21 @@ def test_predict_measures_a_centerline_project(cfg) -> None:
     assert np.isfinite(clips.loc[shared, columns].to_numpy(float)).any()
     assert np.allclose(clips.loc[shared, columns].to_numpy(float),
                        dense.loc[shared, columns].to_numpy(float), equal_nan=True)
+
+
+def test_predict_over_several_processes_gives_the_same_table(cfg, monkeypatch) -> None:
+    from trackanno.infer.densepredict import build_dense_features
+
+    serial = build_dense_features(cfg)
+    monkeypatch.setattr(workers, "count", lambda n_tasks, n_units: 2)
+    pd.testing.assert_frame_equal(build_dense_features(cfg), serial, rtol=1e-9, atol=1e-12)
+
+
+def test_an_error_while_making_the_tasks_is_raised() -> None:
+    def tasks():
+        yield (-1,)
+        raise RuntimeError("no more")
+
+    with pytest.raises(RuntimeError, match="no more"):
+        list(workers.run(abs, tasks(), 2, NullReporter()))
+    assert not workers._POOL_LOCK.locked()
